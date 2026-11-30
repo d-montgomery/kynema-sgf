@@ -7,9 +7,15 @@
 #include "src/utilities/constants.H"
 #include "AMReX_REAL.H"
 
+#include <memory>
+
 using namespace amrex::literals;
 
 namespace kynema_sgf::pde::icns {
+
+namespace uhlmann {
+class UhlmannForcing;
+}
 
 /* Adds the forcing term to include the presence of immersed boundary */
 class DragForcing : public MomentumSource::Register<DragForcing>
@@ -68,6 +74,10 @@ private:
     amrex::Real m_kappa{0.41_rt};
     amrex::Real m_gamma_m{5.0_rt};
     amrex::Real m_beta_m{16.0_rt};
+
+    // Immersed boundary method: stair_step (cell blanking) or uhlmann
+    bool m_use_uhlmann{false};
+    std::unique_ptr<uhlmann::UhlmannForcing> m_uhlmann;
 };
 
 } // namespace kynema_sgf::pde::icns

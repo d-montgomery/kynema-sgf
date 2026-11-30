@@ -24,6 +24,25 @@ enum class ChannelVelocityProfile : std::uint8_t { Uniform, Linear, Parabolic };
     const amrex::Real& hcoord,
     const amrex::Real& vcoord);
 
+/* Signed distance (positive inside) to a trapezoid cross section. Exact
+ * inside the trapezoid and near its edges.
+ */
+[[nodiscard]] AMREX_GPU_HOST_DEVICE amrex::Real trapezoid_signed_distance(
+    const amrex::Real& top,
+    const amrex::Real& bottom,
+    const amrex::Real& height,
+    const amrex::Real& hcoord,
+    const amrex::Real& vcoord);
+
+/* First-order signed distance (positive inside) to an ellipse cross section
+ * with full axes ax_horz and ax_vert. Exact for circles.
+ */
+[[nodiscard]] AMREX_GPU_HOST_DEVICE amrex::Real ellipse_signed_distance(
+    const amrex::Real& ax_horz,
+    const amrex::Real& ax_vert,
+    const amrex::Real& hcoord,
+    const amrex::Real& vcoord);
+
 /* Check if a point is within the bounding planes of a segment
  *  defined by start and end points.
  */
@@ -99,6 +118,11 @@ public:
     void pre_advance_work() override {}
 
     void post_advance_work() override {}
+
+    /* Fill phi with the signed distance to the channel walls (positive in
+     * the fluid) at cell centers, including ghost cells.
+     */
+    void compute_signed_distance(int level, amrex::MultiFab& phi) const;
 
 private:
     CFDSim& m_sim;

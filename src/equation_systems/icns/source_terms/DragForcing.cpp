@@ -1,4 +1,5 @@
 #include "src/equation_systems/icns/source_terms/DragForcing.H"
+#include "src/equation_systems/icns/source_terms/UhlmannForcing.H"
 #include "src/equation_systems/vof/volume_fractions.H"
 #include "src/utilities/IOManager.H"
 #include "AMReX_Gpu.H"
@@ -185,6 +186,18 @@ DragForcing::DragForcing(const CFDSim& sim)
     pp_abl.query("kappa", m_kappa);
     pp_abl.query("mo_gamma_m", m_gamma_m);
     pp_abl.query("mo_beta_m", m_beta_m);
+
+    std::string ib_method = "stair_step";
+    pp.query("ib_method", ib_method);
+    ib_method = amrex::toLower(ib_method);
+    if (ib_method == "uhlmann") {
+        m_use_uhlmann = true;
+        m_uhlmann = std::make_unique<uhlmann::UhlmannForcing>(sim);
+    } else if (ib_method != "stair_step") {
+        amrex::Abort(
+            "DragForcing.ib_method must be stair_step or uhlmann, not " +
+            ib_method);
+    }
 }
 
 DragForcing::~DragForcing() = default;
@@ -282,8 +295,16 @@ void DragForcing::operator()(
 
     const int nwvals = static_cast<int>(m_wind_heights.size());
 
+    // Uhlmann forcing replaces the near-wall drag and penalizes only cells
+    // deep inside the solid
     const int has_terrain_drag =
-        this->m_sim.repo().int_field_exists("terrain_drag") ? 1 : 0;
+        (!m_use_uhlmann && this->m_sim.repo().int_field_exists("terrain_drag"))
+            ? 1
+            : 0;
+    const int use_pen_mask = m_use_uhlmann ? 1 : 0;
+    auto const& pen_arrs =
+        m_use_uhlmann ? m_uhlmann->interior_mask(src_term).const_arrays()
+                      : amrex::MultiArray4<int const>();
     const int has_terrainz0 =
         this->m_sim.repo().field_exists("terrainz0") ? 1 : 0;
     const int has_terrain_damping =
@@ -438,8 +459,10 @@ void DragForcing::operator()(
                                          : (n == 1) ? target_v
                                                     : target_w;
 
-            src_arrs[nbx](i, j, k, n) -=
-                (CdM_m * (vel_n - target_n) * blank_arrs[nbx](i, j, k));
+            const int pen = (use_pen_mask != 0)
+                                ? blank_arrs[nbx](i, j, k) * pen_arrs[nbx](i, j, k)
+                                : blank_arrs[nbx](i, j, k);
+            src_arrs[nbx](i, j, k, n) -= (CdM_m * (vel_n - target_n) * pen);
 
             if (has_terrain_drag != 0) {
                 amrex::Real drag_force_n = 0.0_rt;
@@ -470,6 +493,10 @@ void DragForcing::operator()(
             }
         });
     amrex::Gpu::streamSynchronize();
+
+    if (m_use_uhlmann) {
+        (*m_uhlmann)(lev, fstate, src_term);
+    }
 }
 
 } // namespace kynema_sgf::pde::icns

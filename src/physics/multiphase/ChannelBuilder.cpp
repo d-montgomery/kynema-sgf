@@ -39,6 +39,43 @@ namespace kynema_sgf::channelbuilder {
         0.25_rt);
 }
 
+[[nodiscard]] AMREX_GPU_HOST_DEVICE amrex::Real trapezoid_signed_distance(
+    const amrex::Real& top,
+    const amrex::Real& bottom,
+    const amrex::Real& height,
+    const amrex::Real& hcoord,
+    const amrex::Real& vcoord)
+{
+    // Same geometry as trapezoid(): |h| <= a - s*v, |v| <= height/2
+    const amrex::Real a = (top + bottom) / 4.0_rt;
+    const amrex::Real s = (bottom - top) / (2.0_rt * height);
+    const amrex::Real d_side =
+        (a - (s * vcoord) - std::abs(hcoord)) / std::sqrt(1.0_rt + (s * s));
+    const amrex::Real d_top = (0.5_rt * height) - vcoord;
+    const amrex::Real d_bot = (0.5_rt * height) + vcoord;
+    return amrex::min<amrex::Real>(d_side, amrex::min(d_top, d_bot));
+}
+
+[[nodiscard]] AMREX_GPU_HOST_DEVICE amrex::Real ellipse_signed_distance(
+    const amrex::Real& ax_horz,
+    const amrex::Real& ax_vert,
+    const amrex::Real& hcoord,
+    const amrex::Real& vcoord)
+{
+    const amrex::Real ah = 0.5_rt * ax_horz;
+    const amrex::Real av = 0.5_rt * ax_vert;
+    const amrex::Real g = std::sqrt(
+        ((hcoord * hcoord) / (ah * ah)) + ((vcoord * vcoord) / (av * av)));
+    const amrex::Real grad = std::sqrt(
+        ((hcoord * hcoord) / (ah * ah * ah * ah)) +
+        ((vcoord * vcoord) / (av * av * av * av)));
+    if (grad < constants::EPS) {
+        return amrex::min(ah, av);
+    }
+    // phi = (1 - g) / |grad g|, with |grad g| = grad / g
+    return (1.0_rt - g) * g / grad;
+}
+
 [[nodiscard]] AMREX_GPU_HOST_DEVICE bool is_point_within_planes(
     const amrex::Real& x,
     const amrex::Real& y,
@@ -625,6 +662,71 @@ void ChannelBuilder::post_regrid_actions()
     for (int lev = 0; lev < nlevels; ++lev) {
         initialize_fields(lev, m_sim.repo().mesh().Geom(lev));
     }
+}
+
+void ChannelBuilder::compute_signed_distance(
+    int level, amrex::MultiFab& phi) const
+{
+    const auto& geom = m_mesh.Geom(level);
+    const auto& dx = geom.CellSizeArray();
+    const auto& prob_lo = geom.ProbLoArray();
+
+    const int nseg = static_cast<int>(m_type.size());
+    const ChannelSegmentType* type_ptr = m_type.data();
+    const amrex::Real* dim0_s_ptr = m_dim0_s.data();
+    const amrex::Real* dim1_s_ptr = m_dim1_s.data();
+    const amrex::Real* dim2_s_ptr = m_dim2_s.data();
+    const amrex::Real* dim0_e_ptr = m_dim0_e.data();
+    const amrex::Real* dim1_e_ptr = m_dim1_e.data();
+    const amrex::Real* dim2_e_ptr = m_dim2_e.data();
+    const amrex::Array<amrex::Real, 3>* start_ptr = m_segment_start.data();
+    const amrex::Array<amrex::Real, 3>* end_ptr = m_segment_end.data();
+    const bool multiphase = m_is_multiphase;
+    const amrex::Real land_level = m_land_level;
+
+    auto phi_arrs = phi.arrays();
+    amrex::ParallelFor(
+        phi, phi.nGrowVect(),
+        [=] AMREX_GPU_DEVICE(int nbx, int i, int j, int k) {
+            const amrex::Real x = prob_lo[0] + ((i + 0.5_rt) * dx[0]);
+            const amrex::Real y = prob_lo[1] + ((j + 0.5_rt) * dx[1]);
+            const amrex::Real z = prob_lo[2] + ((k + 0.5_rt) * dx[2]);
+
+            // Union of segments: maximum of the per-segment distances
+            amrex::Real dist = -constants::LARGE_NUM;
+            for (int seg = 0; seg < nseg; ++seg) {
+                const auto& start = start_ptr[seg];
+                const auto& end = end_ptr[seg];
+                if (!is_point_within_planes(
+                        x, y, z, start[0], start[1], start[2], end[0], end[1],
+                        end[2])) {
+                    continue;
+                }
+                const auto local_dims = get_local_dimensions(
+                    x, y, z, start[0], start[1], start[2], end[0], end[1],
+                    end[2], dim0_s_ptr[seg], dim1_s_ptr[seg], dim2_s_ptr[seg],
+                    dim0_e_ptr[seg], dim1_e_ptr[seg], dim2_e_ptr[seg]);
+                const auto local_coords = transform_to_local_coordinates(
+                    true, false, x, y, z, start[0], start[1], start[2], end[0],
+                    end[1], end[2]);
+                const amrex::Real yloc = local_coords[1];
+                const amrex::Real zloc = local_coords[2];
+                const amrex::Real dseg =
+                    (type_ptr[seg] == ChannelSegmentType::Ellipse)
+                        ? ellipse_signed_distance(
+                              local_dims[0], local_dims[1], yloc, zloc)
+                        : trapezoid_signed_distance(
+                              local_dims[0], local_dims[1], local_dims[2],
+                              yloc, zloc);
+                dist = amrex::max(dist, dseg);
+            }
+            if (multiphase) {
+                // Above land level is fluid
+                dist = amrex::max(dist, z - land_level);
+            }
+            phi_arrs[nbx](i, j, k) = dist;
+        });
+    amrex::Gpu::streamSynchronize();
 }
 
 } // namespace kynema_sgf::channelbuilder
