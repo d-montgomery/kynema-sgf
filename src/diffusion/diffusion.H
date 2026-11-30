@@ -26,6 +26,33 @@ void viscosity_to_uniform_space(
     const kynema_sgf::FieldRepo& repo,
     int lev);
 
+/** True when the ghost-point immersed-boundary implicit penalty applies
+ *
+ *  Requires the `ib_penalty` field and a `<field_name>_ib_target` field.
+ */
+bool has_ib_penalty(
+    const kynema_sgf::FieldRepo& repo, const std::string& field_name);
+
+/** A coefficients rho*(1 + P) for the immersed-boundary implicit penalty */
+void ib_penalty_acoeffs(
+    const kynema_sgf::FieldRepo& repo,
+    int lev,
+    const amrex::MultiFab& rho,
+    amrex::MultiFab& acoef);
+
+/** Add rho*P*target to the rhs of the implicit diffusion solve
+ *
+ *  The initial guess is also set to the target where P > 0 so that the
+ *  large penalty does not inflate the initial residual.
+ */
+void ib_penalty_rhs(
+    const kynema_sgf::FieldRepo& repo,
+    const std::string& field_name,
+    int lev,
+    const amrex::MultiFab& rho,
+    amrex::MultiFab& rhs,
+    amrex::MultiFab& fld);
+
 } // namespace diffusion
 
 #endif /* DIFFUSION_H */

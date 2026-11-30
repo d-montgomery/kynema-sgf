@@ -1,5 +1,6 @@
 #include "src/physics/TerrainDrag.H"
 #include "src/CFDSim.H"
+#include "src/immersed_boundary/ghost_point/GhostPointIB.H"
 #include "AMReX_iMultiFab.H"
 #include "AMReX_MultiFabUtil.H"
 #include "AMReX_ParmParse.H"
@@ -73,7 +74,25 @@ TerrainDrag::TerrainDrag(CFDSim& sim)
     pp.query("horizontal_slope_end", m_horizontal_slope_end);
     pp.query("vertical_slope", m_vertical_slope);
     pp.query("vertical_full", m_vertical_full);
+
+    std::string ib_method = "blanking";
+    pp.query("ib_method", ib_method);
+    ib_method = amrex::toLower(ib_method);
+    if (ib_method == "ghost_point") {
+        if (m_terrain_is_waves) {
+            amrex::Abort(
+                "TerrainDrag: ib_method = ghost_point is not supported for "
+                "terrain built from OceanWaves");
+        }
+        m_ghost_ib = std::make_unique<ib::GhostPointIB>(m_sim);
+    } else if (ib_method != "blanking") {
+        amrex::Abort(
+            "TerrainDrag: invalid ib_method '" + ib_method +
+            "'. Use 'blanking' or 'ghost_point'.");
+    }
 }
+
+TerrainDrag::~TerrainDrag() = default;
 
 void TerrainDrag::initialize_fields(int level, const amrex::Geometry& geom)
 {
@@ -187,6 +206,41 @@ void TerrainDrag::initialize_fields(int level, const amrex::Geometry& geom)
         });
     amrex::Gpu::streamSynchronize();
 
+    if (m_ghost_ib) {
+        // Signed distance to the terrain surface z = h(x, y), positive above
+        auto& lvs_field = m_ghost_ib->levelset();
+        auto& lvs = lvs_field(level);
+        const auto& lvs_arrs = lvs.arrays();
+        const auto& nrm_arrs = m_ghost_ib->normal()(level).arrays();
+        const amrex::Real hdx = 0.5_rt * dx[0];
+        const amrex::Real hdy = 0.5_rt * dx[1];
+        amrex::ParallelFor(
+            lvs, lvs_field.num_grow(),
+            [=] AMREX_GPU_DEVICE(int nbx, int i, int j, int k) noexcept {
+                const amrex::Real x = prob_lo[0] + ((i + 0.5_rt) * dx[0]);
+                const amrex::Real y = prob_lo[1] + ((j + 0.5_rt) * dx[1]);
+                const amrex::Real z = prob_lo[2] + ((k + 0.5_rt) * dx[2]);
+                const auto height = [=](amrex::Real xx, amrex::Real yy) {
+                    return interp::bilinear(
+                        xterrain_ptr, xterrain_ptr + xterrain_size,
+                        yterrain_ptr, yterrain_ptr + yterrain_size,
+                        zterrain_ptr, xx, yy);
+                };
+                const amrex::Real h = height(x, y);
+                const amrex::Real hx =
+                    (height(x + hdx, y) - height(x - hdx, y)) / (2.0_rt * hdx);
+                const amrex::Real hy =
+                    (height(x, y + hdy) - height(x, y - hdy)) / (2.0_rt * hdy);
+                const amrex::Real norm =
+                    std::sqrt(1.0_rt + (hx * hx) + (hy * hy));
+                lvs_arrs[nbx](i, j, k) = (z - h) / norm;
+                nrm_arrs[nbx](i, j, k, 0) = -hx / norm;
+                nrm_arrs[nbx](i, j, k, 1) = -hy / norm;
+                nrm_arrs[nbx](i, j, k, 2) = 1.0_rt / norm;
+            });
+        amrex::Gpu::streamSynchronize();
+    }
+
     // Lateral East
     const amrex::Real horizontal_tau = m_horizontal_tau;
     const amrex::Real horizontal_abl_height = m_horizontal_abl_height;
@@ -298,6 +352,10 @@ void TerrainDrag::initialize_fields(int level, const amrex::Geometry& geom)
 
 void TerrainDrag::post_init_actions()
 {
+    if (m_ghost_ib) {
+        m_ghost_ib->update_geometry();
+        m_ghost_ib->update_targets(m_sim.time().current_time());
+    }
     if (!m_terrain_is_waves) {
         return;
     }
@@ -323,7 +381,19 @@ void TerrainDrag::post_regrid_actions()
         for (int lev = 0; lev < nlevels; ++lev) {
             initialize_fields(lev, m_sim.repo().mesh().Geom(lev));
         }
+        if (m_ghost_ib) {
+            m_ghost_ib->update_geometry();
+            m_ghost_ib->update_targets(m_sim.time().current_time());
+        }
     }
+}
+
+void TerrainDrag::post_advance_work()
+{
+    if (!m_ghost_ib) {
+        return;
+    }
+    m_ghost_ib->update_targets(m_sim.time().new_time());
 }
 
 void TerrainDrag::convert_waves_to_terrain_fields()

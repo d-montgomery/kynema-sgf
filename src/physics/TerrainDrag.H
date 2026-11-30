@@ -1,9 +1,15 @@
 #ifndef TERRAINDRAG_H
 #define TERRAINDRAG_H
 
+#include <memory>
+
 #include "src/core/Physics.H"
 #include "src/core/Field.H"
 #include "src/CFDSim.H"
+
+namespace kynema_sgf::ib {
+class GhostPointIB;
+} // namespace kynema_sgf::ib
 
 namespace kynema_sgf::terraindrag {
 
@@ -16,7 +22,12 @@ public:
 
     explicit TerrainDrag(CFDSim& sim);
 
-    ~TerrainDrag() override = default;
+    ~TerrainDrag() override;
+
+    TerrainDrag(const TerrainDrag&) = delete;
+    TerrainDrag& operator=(const TerrainDrag&) = delete;
+    TerrainDrag(TerrainDrag&&) = delete;
+    TerrainDrag& operator=(TerrainDrag&&) = delete;
 
     void initialize_fields(int level, const amrex::Geometry& geom) override;
 
@@ -28,7 +39,7 @@ public:
 
     void pre_advance_work() override;
 
-    void post_advance_work() override {}
+    void post_advance_work() override;
 
     // Terrain Drag for waves
 
@@ -95,6 +106,9 @@ private:
     const std::string m_wave_volume_fraction_name{"ow_vof"};
     const std::string m_wave_negative_elevation_name{"ow_levelset"};
     const std::string m_wave_velocity_name{"ow_velocity"};
+
+    //! Ghost-point IB (only when TerrainDrag.ib_method = ghost_point)
+    std::unique_ptr<ib::GhostPointIB> m_ghost_ib;
 };
 } // namespace kynema_sgf::terraindrag
 

@@ -168,7 +168,7 @@ DragForcing::DragForcing(const CFDSim& sim)
         }
     }
     if (phy_mgr.contains("OceanWaves") && !sim.repo().field_exists("vof")) {
-        const auto terrain_phys =
+        const auto& terrain_phys =
             m_sim.physics_manager().get<kynema_sgf::terraindrag::TerrainDrag>();
         const auto target_vel_name = terrain_phys.wave_velocity_field_name();
         m_target_vel = &sim.repo().get_field(target_vel_name);
@@ -223,6 +223,24 @@ void DragForcing::operator()(
     auto const& target_lvs_arrs = m_terrain_is_waves
                                       ? (*m_target_levelset)(lev).const_arrays()
                                       : amrex::MultiArray4<amrex::Real const>();
+
+    // Ghost-point immersed boundary: the target velocity in the solid comes
+    // from the image-point reconstruction and replaces the wall-function
+    // forcing of the blanking approach
+    const bool is_ghost_ib =
+        this->m_sim.repo().field_exists("velocity_ib_target");
+    auto const& ib_target_arrs =
+        is_ghost_ib ? this->m_sim.repo()
+                          .get_field("velocity_ib_target")(lev)
+                          .const_arrays()
+                    : amrex::MultiArray4<amrex::Real const>();
+    const bool has_wall_stress =
+        this->m_sim.repo().field_exists("ib_wall_stress_source");
+    auto const& wall_stress_arrs =
+        has_wall_stress ? this->m_sim.repo()
+                              .get_field("ib_wall_stress_source")(lev)
+                              .const_arrays()
+                        : amrex::MultiArray4<amrex::Real const>();
 
     auto const& blank_arrs =
         this->m_sim.repo().get_int_field("terrain_blank")(lev).const_arrays();
@@ -283,7 +301,9 @@ void DragForcing::operator()(
     const int nwvals = static_cast<int>(m_wind_heights.size());
 
     const int has_terrain_drag =
-        this->m_sim.repo().int_field_exists("terrain_drag") ? 1 : 0;
+        (this->m_sim.repo().int_field_exists("terrain_drag") && !is_ghost_ib)
+            ? 1
+            : 0;
     const int has_terrainz0 =
         this->m_sim.repo().field_exists("terrainz0") ? 1 : 0;
     const int has_terrain_damping =
@@ -421,6 +441,11 @@ void DragForcing::operator()(
                 target_v = target_vel_arrs[nbx](i, j, k, 1);
                 target_w = target_vel_arrs[nbx](i, j, k, 2);
             }
+            if (is_ghost_ib) {
+                target_u = ib_target_arrs[nbx](i, j, k, 0);
+                target_v = ib_target_arrs[nbx](i, j, k, 1);
+                target_w = ib_target_arrs[nbx](i, j, k, 2);
+            }
             // Default is temporal implementation
             amrex::Real CdM_m = 1.0_rt / (terrain_time_factor * dt);
             if (do_original_terrain != 0) {
@@ -440,6 +465,10 @@ void DragForcing::operator()(
 
             src_arrs[nbx](i, j, k, n) -=
                 (CdM_m * (vel_n - target_n) * blank_arrs[nbx](i, j, k));
+
+            if (has_wall_stress) {
+                src_arrs[nbx](i, j, k, n) += wall_stress_arrs[nbx](i, j, k, n);
+            }
 
             if (has_terrain_drag != 0) {
                 amrex::Real drag_force_n = 0.0_rt;

@@ -1,5 +1,7 @@
 #include "src/physics/multiphase/ChannelBuilder.H"
 #include "src/physics/multiphase/MultiPhase.H"
+#include "src/immersed_boundary/ghost_point/GhostPointIB.H"
+#include "src/immersed_boundary/ghost_point/ghost_point_utils.H"
 #include "src/utilities/math_ops.H"
 #include "src/utilities/constants.H"
 #include "src/utilities/IOManager.H"
@@ -165,6 +167,42 @@ transform_to_local_coordinates(
 
     return amrex::GpuArray<amrex::Real, 3>{{xloc, yloc, zloc}};
 }
+
+namespace {
+
+/* Signed distance (positive inside) to the cross-section of one segment,
+ * ignoring the bounding planes of the segment.
+ */
+AMREX_GPU_HOST_DEVICE amrex::Real segment_sdf(
+    const amrex::Real x,
+    const amrex::Real y,
+    const amrex::Real z,
+    const ChannelSegmentType seg_type,
+    const amrex::Array<amrex::Real, 3>& start,
+    const amrex::Array<amrex::Real, 3>& end,
+    const amrex::Real dim0_s,
+    const amrex::Real dim1_s,
+    const amrex::Real dim2_s,
+    const amrex::Real dim0_e,
+    const amrex::Real dim1_e,
+    const amrex::Real dim2_e)
+{
+    const auto local_dims = get_local_dimensions(
+        x, y, z, start[0], start[1], start[2], end[0], end[1], end[2], dim0_s,
+        dim1_s, dim2_s, dim0_e, dim1_e, dim2_e);
+    const auto local_coords = transform_to_local_coordinates(
+        true, false, x, y, z, start[0], start[1], start[2], end[0], end[1],
+        end[2]);
+    if (seg_type == ChannelSegmentType::Ellipse) {
+        return ib::ghost_point::ellipse_sdf(
+            local_dims[0], local_dims[1], local_coords[1], local_coords[2]);
+    }
+    return ib::ghost_point::trapezoid_sdf(
+        local_dims[0], local_dims[1], local_dims[2], local_coords[1],
+        local_coords[2]);
+}
+
+} // namespace
 
 ChannelBuilder::ChannelBuilder(CFDSim& sim)
     : m_sim(sim), m_repo(sim.repo()), m_mesh(sim.mesh())
@@ -350,7 +388,25 @@ ChannelBuilder::ChannelBuilder(CFDSim& sim)
     amrex::Gpu::copy(
         amrex::Gpu::hostToDevice, h_flow_speed.begin(), h_flow_speed.end(),
         m_flow_speed.begin());
+
+    std::string ib_method = "blanking";
+    pp.query("ib_method", ib_method);
+    ib_method = amrex::toLower(ib_method);
+    if (ib_method == "ghost_point") {
+        if (!m_initialize_terrain) {
+            amrex::Abort(
+                "ChannelBuilder: ib_method = ghost_point requires "
+                "initialize_terrain = true");
+        }
+        m_ghost_ib = std::make_unique<ib::GhostPointIB>(m_sim);
+    } else if (ib_method != "blanking") {
+        amrex::Abort(
+            "ChannelBuilder: invalid ib_method '" + ib_method +
+            "'. Use 'blanking' or 'ghost_point'.");
+    }
 }
+
+ChannelBuilder::~ChannelBuilder() = default;
 
 void ChannelBuilder::initialize_fields(int level, const amrex::Geometry& geom)
 {
@@ -616,6 +672,122 @@ void ChannelBuilder::initialize_fields(int level, const amrex::Geometry& geom)
         mphase.levelset2vof(level);
         mphase.set_density_via_vof(level);
     }
+
+    if (m_ghost_ib) {
+        compute_levelset(level, geom);
+    }
+}
+
+void ChannelBuilder::compute_levelset(int level, const amrex::Geometry& geom)
+{
+    BL_PROFILE("kynema-sgf::" + this->identifier() + "::compute_levelset");
+    const auto& dx = geom.CellSizeArray();
+    const auto& prob_lo = geom.ProbLoArray();
+    const amrex::Real fd_delta =
+        1.0e-3_rt * amrex::min(dx[0], amrex::min(dx[1], dx[2]));
+    const amrex::Real phi_far =
+        -2.0_rt * (geom.ProbLength(0) + geom.ProbLength(1) +
+                   geom.ProbLength(2));
+
+    auto& lvs_field = m_ghost_ib->levelset();
+    auto& lvs = lvs_field(level);
+    const auto& lvs_arrs = lvs.arrays();
+    const auto& nrm_arrs = m_ghost_ib->normal()(level).arrays();
+
+    const int nseg = static_cast<int>(m_type.size());
+    const ChannelSegmentType* type_ptr = m_type.data();
+    const amrex::Real* dim0_s_ptr = m_dim0_s.data();
+    const amrex::Real* dim1_s_ptr = m_dim1_s.data();
+    const amrex::Real* dim2_s_ptr = m_dim2_s.data();
+    const amrex::Real* dim0_e_ptr = m_dim0_e.data();
+    const amrex::Real* dim1_e_ptr = m_dim1_e.data();
+    const amrex::Real* dim2_e_ptr = m_dim2_e.data();
+    const amrex::Array<amrex::Real, 3>* start_ptr = m_segment_start.data();
+    const amrex::Array<amrex::Real, 3>* end_ptr = m_segment_end.data();
+    const bool multiphase = m_is_multiphase;
+    const amrex::Real land_level = m_land_level;
+
+    amrex::ParallelFor(
+        lvs, lvs_field.num_grow(),
+        [=] AMREX_GPU_DEVICE(int nbx, int i, int j, int k) noexcept {
+            const amrex::Real x = prob_lo[0] + ((i + 0.5_rt) * dx[0]);
+            const amrex::Real y = prob_lo[1] + ((j + 0.5_rt) * dx[1]);
+            const amrex::Real z = prob_lo[2] + ((k + 0.5_rt) * dx[2]);
+
+            // Union of segments: maximum signed distance over the segments
+            // whose bounding planes contain the point (same test as blanking)
+            amrex::Real phi = phi_far;
+            int best = -1;
+            for (int seg = 0; seg < nseg; ++seg) {
+                const auto& start = start_ptr[seg];
+                const auto& end = end_ptr[seg];
+                if (!is_point_within_planes(
+                        x, y, z, start[0], start[1], start[2], end[0],
+                        end[1], end[2])) {
+                    continue;
+                }
+                const amrex::Real d = segment_sdf(
+                    x, y, z, type_ptr[seg], start, end, dim0_s_ptr[seg],
+                    dim1_s_ptr[seg], dim2_s_ptr[seg], dim0_e_ptr[seg],
+                    dim1_e_ptr[seg], dim2_e_ptr[seg]);
+                if (d > phi) {
+                    phi = d;
+                    best = seg;
+                }
+            }
+
+            amrex::Real nrm[3] = {0.0_rt, 0.0_rt, 0.0_rt};
+            if (best >= 0) {
+                const auto& start = start_ptr[best];
+                const auto& end = end_ptr[best];
+                const auto sdf = [&](amrex::Real xx, amrex::Real yy,
+                                     amrex::Real zz) {
+                    return segment_sdf(
+                        xx, yy, zz, type_ptr[best], start, end,
+                        dim0_s_ptr[best], dim1_s_ptr[best], dim2_s_ptr[best],
+                        dim0_e_ptr[best], dim1_e_ptr[best], dim2_e_ptr[best]);
+                };
+                nrm[0] = sdf(x + fd_delta, y, z) - sdf(x - fd_delta, y, z);
+                nrm[1] = sdf(x, y + fd_delta, z) - sdf(x, y - fd_delta, z);
+                nrm[2] = sdf(x, y, z + fd_delta) - sdf(x, y, z - fd_delta);
+                const amrex::Real mag = std::sqrt(
+                    (nrm[0] * nrm[0]) + (nrm[1] * nrm[1]) + (nrm[2] * nrm[2]));
+                for (auto& c : nrm) {
+                    c = (mag > 0.0_rt) ? c / mag : 0.0_rt;
+                }
+            }
+
+            // Above land level is fluid in the multiphase case
+            if (multiphase && (z - land_level) > phi) {
+                phi = z - land_level;
+                nrm[0] = 0.0_rt;
+                nrm[1] = 0.0_rt;
+                nrm[2] = 1.0_rt;
+            }
+
+            lvs_arrs[nbx](i, j, k) = phi;
+            for (int n = 0; n < 3; ++n) {
+                nrm_arrs[nbx](i, j, k, n) = nrm[n];
+            }
+        });
+    amrex::Gpu::streamSynchronize();
+}
+
+void ChannelBuilder::post_init_actions()
+{
+    if (!m_ghost_ib) {
+        return;
+    }
+    m_ghost_ib->update_geometry();
+    m_ghost_ib->update_targets(m_sim.time().current_time());
+}
+
+void ChannelBuilder::post_advance_work()
+{
+    if (!m_ghost_ib) {
+        return;
+    }
+    m_ghost_ib->update_targets(m_sim.time().new_time());
 }
 
 void ChannelBuilder::post_regrid_actions()
@@ -624,6 +796,10 @@ void ChannelBuilder::post_regrid_actions()
     const int nlevels = m_sim.repo().num_active_levels();
     for (int lev = 0; lev < nlevels; ++lev) {
         initialize_fields(lev, m_sim.repo().mesh().Geom(lev));
+    }
+    if (m_ghost_ib) {
+        m_ghost_ib->update_geometry();
+        m_ghost_ib->update_targets(m_sim.time().current_time());
     }
 }
 

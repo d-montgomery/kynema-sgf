@@ -265,4 +265,55 @@ void viscosity_to_uniform_space(
     amrex::Gpu::streamSynchronize();
 }
 
+bool has_ib_penalty(
+    const kynema_sgf::FieldRepo& repo, const std::string& field_name)
+{
+    return repo.field_exists("ib_penalty") &&
+           repo.field_exists(field_name + "_ib_target");
+}
+
+void ib_penalty_acoeffs(
+    const kynema_sgf::FieldRepo& repo,
+    const int lev,
+    const amrex::MultiFab& rho,
+    amrex::MultiFab& acoef)
+{
+    const auto& pen_arrs = repo.get_field("ib_penalty")(lev).const_arrays();
+    const auto& rho_arrs = rho.const_arrays();
+    const auto& a_arrs = acoef.arrays();
+    amrex::ParallelFor(
+        acoef, [=] AMREX_GPU_DEVICE(int nbx, int i, int j, int k) noexcept {
+            a_arrs[nbx](i, j, k) = rho_arrs[nbx](i, j, k) *
+                                   (1.0_rt + pen_arrs[nbx](i, j, k));
+        });
+    amrex::Gpu::streamSynchronize();
+}
+
+void ib_penalty_rhs(
+    const kynema_sgf::FieldRepo& repo,
+    const std::string& field_name,
+    const int lev,
+    const amrex::MultiFab& rho,
+    amrex::MultiFab& rhs,
+    amrex::MultiFab& fld)
+{
+    const auto& pen_arrs = repo.get_field("ib_penalty")(lev).const_arrays();
+    const auto& tgt_arrs =
+        repo.get_field(field_name + "_ib_target")(lev).const_arrays();
+    const auto& rho_arrs = rho.const_arrays();
+    const auto& rhs_arrs = rhs.arrays();
+    const auto& fld_arrs = fld.arrays();
+    amrex::ParallelFor(
+        rhs, amrex::IntVect(0), rhs.nComp(),
+        [=] AMREX_GPU_DEVICE(int nbx, int i, int j, int k, int n) noexcept {
+            const amrex::Real pen = pen_arrs[nbx](i, j, k);
+            if (pen > 0.0_rt) {
+                const amrex::Real tgt = tgt_arrs[nbx](i, j, k, n);
+                rhs_arrs[nbx](i, j, k, n) += rho_arrs[nbx](i, j, k) * pen * tgt;
+                fld_arrs[nbx](i, j, k, n) = tgt;
+            }
+        });
+    amrex::Gpu::streamSynchronize();
+}
+
 } // namespace diffusion

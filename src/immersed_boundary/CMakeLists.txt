@@ -3,4 +3,5 @@ target_sources(${kynema_sgf_lib_name}
   IB.cpp
   )
 add_subdirectory(bluff_body)
+add_subdirectory(ghost_point)
 

@@ -1,10 +1,16 @@
 #ifndef CHANNELBUILDER_H
 #define CHANNELBUILDER_H
 
+#include <memory>
+
 #include "src/core/Physics.H"
 #include "src/core/Field.H"
 #include "src/CFDSim.H"
 #include "AMReX_Gpu.H"
+
+namespace kynema_sgf::ib {
+class GhostPointIB;
+} // namespace kynema_sgf::ib
 
 namespace kynema_sgf::channelbuilder {
 
@@ -86,21 +92,32 @@ public:
 
     explicit ChannelBuilder(CFDSim& sim);
 
-    ~ChannelBuilder() override = default;
+    ~ChannelBuilder() override;
+
+    ChannelBuilder(const ChannelBuilder&) = delete;
+    ChannelBuilder& operator=(const ChannelBuilder&) = delete;
+    ChannelBuilder(ChannelBuilder&&) = delete;
+    ChannelBuilder& operator=(ChannelBuilder&&) = delete;
 
     void initialize_fields(int level, const amrex::Geometry& geom) override;
 
     void pre_init_actions() override {}
 
-    void post_init_actions() override {}
+    void post_init_actions() override;
 
     void post_regrid_actions() override;
 
     void pre_advance_work() override {}
 
-    void post_advance_work() override {}
+    void post_advance_work() override;
 
 private:
+    //! Signed distance and normal for the ghost-point immersed boundary
+    void compute_levelset(int level, const amrex::Geometry& geom);
+
+    //! Ghost-point IB (only when ChannelBuilder.ib_method = ghost_point)
+    std::unique_ptr<ib::GhostPointIB> m_ghost_ib;
+
     CFDSim& m_sim;
     const FieldRepo& m_repo;
     const amrex::AmrCore& m_mesh;

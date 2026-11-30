@@ -351,7 +351,10 @@ void incflo::ApplyProjection(
     options(*nodal_projector);
     nodal_projector->setDomainBC(bclo, bchi);
 
-    bool has_ib = m_sim.physics_manager().contains("IB");
+    // Ghost-point IB on terrain masks deep solid nodes in the same way
+    bool has_ib = m_sim.physics_manager().contains("IB") ||
+                  (repo().field_exists("ib_penalty") &&
+                   repo().int_field_exists("mask_node"));
     if (has_ib) {
         auto div_vel_rhs =
             sim().repo().create_scratch_field(1, 0, kynema_sgf::FieldLoc::NODE);

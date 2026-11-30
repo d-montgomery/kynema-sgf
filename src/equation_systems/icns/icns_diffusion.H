@@ -187,6 +187,8 @@ public:
         const amrex::Real alpha = 1.0_rt;
         const amrex::Real beta = dt;
         m_solver_scalar->setScalars(alpha, beta);
+        const bool ib_penalty =
+            !m_mesh_mapping && diffusion::has_ib_penalty(repo, field.name());
 
         for (int lev = 0; lev < nlevels; ++lev) {
             m_solver_scalar->setLevelBC(lev, &m_pdefields.field(lev));
@@ -198,6 +200,12 @@ public:
                     (*rho_times_detJ)(lev), density(lev), 0, (*mesh_detJ)(lev),
                     0, 0, 1, m_density.num_grow()[0]);
                 m_solver_scalar->setACoeffs(lev, (*rho_times_detJ)(lev));
+            } else if (ib_penalty) {
+                amrex::MultiFab acoef(
+                    density(lev).boxArray(), density(lev).DistributionMap(), 1,
+                    0);
+                diffusion::ib_penalty_acoeffs(repo, lev, density(lev), acoef);
+                m_solver_scalar->setACoeffs(lev, acoef);
             } else {
                 m_solver_scalar->setACoeffs(lev, density(lev));
             }
@@ -227,6 +235,14 @@ public:
                 });
         }
         amrex::Gpu::streamSynchronize();
+
+        if (ib_penalty) {
+            for (int lev = 0; lev < nlevels; ++lev) {
+                diffusion::ib_penalty_rhs(
+                    repo, field.name(), lev, density(lev), (*rhs_ptr)(lev),
+                    m_pdefields.field(lev));
+            }
+        }
 
         amrex::MLMG mlmg(*m_solver_scalar);
         m_options(mlmg);
@@ -390,6 +406,8 @@ public:
 
         const amrex::Real alpha = 1.0_rt;
         const amrex::Real beta = dt;
+        const bool ib_penalty =
+            !m_mesh_mapping && diffusion::has_ib_penalty(repo, field.name());
 
         for (int i = 0; i < AMREX_SPACEDIM; ++i) {
             m_solver_scalar[i]->setScalars(alpha, beta);
@@ -409,6 +427,13 @@ public:
                 // A coeffs
                 if (m_mesh_mapping) {
                     m_solver_scalar[i]->setACoeffs(lev, (*rho_times_detJ)(lev));
+                } else if (ib_penalty) {
+                    amrex::MultiFab acoef(
+                        density(lev).boxArray(), density(lev).DistributionMap(),
+                        1, 0);
+                    diffusion::ib_penalty_acoeffs(
+                        repo, lev, density(lev), acoef);
+                    m_solver_scalar[i]->setACoeffs(lev, acoef);
                 } else {
                     m_solver_scalar[i]->setACoeffs(lev, density(lev));
                 }
@@ -441,6 +466,14 @@ public:
                 });
         }
         amrex::Gpu::streamSynchronize();
+
+        if (ib_penalty) {
+            for (int lev = 0; lev < nlevels; ++lev) {
+                diffusion::ib_penalty_rhs(
+                    repo, field.name(), lev, density(lev), (*rhs_ptr)(lev),
+                    m_pdefields.field(lev));
+            }
+        }
 
         for (int i = 0; i < AMREX_SPACEDIM; ++i) {
             auto vel_comp = m_pdefields.field.subview(i);
