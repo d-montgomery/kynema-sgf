@@ -1,5 +1,6 @@
 #include "src/physics/multiphase/ChannelBuilder.H"
 #include "src/physics/multiphase/MultiPhase.H"
+#include "src/equation_systems/icns/source_terms/KoponenIB.H"
 #include "src/utilities/math_ops.H"
 #include "src/utilities/constants.H"
 #include "src/utilities/IOManager.H"
@@ -37,6 +38,43 @@ namespace kynema_sgf::channelbuilder {
         ((hcoord * hcoord) / (ax_horz * ax_horz)) +
             ((vcoord * vcoord) / (ax_vert * ax_vert)) <=
         0.25_rt);
+}
+
+[[nodiscard]] AMREX_GPU_HOST_DEVICE amrex::Real trapezoid_distance(
+    const amrex::Real& top,
+    const amrex::Real& bottom,
+    const amrex::Real& height,
+    const amrex::Real& hcoord,
+    const amrex::Real& vcoord)
+{
+    const amrex::Real half_width = (top + bottom) / 4.0_rt;
+    const amrex::Real slope = (bottom - top) / (2.0_rt * height);
+    const amrex::Real norm = std::sqrt(1.0_rt + (slope * slope));
+    const amrex::Real d_vert = amrex::min(
+        vcoord + (0.5_rt * height), (0.5_rt * height) - vcoord);
+    const amrex::Real d_side = amrex::min(
+        half_width - (slope * vcoord) - hcoord,
+        hcoord + half_width - (slope * vcoord));
+    return amrex::min(d_vert, d_side / norm);
+}
+
+[[nodiscard]] AMREX_GPU_HOST_DEVICE amrex::Real ellipse_distance(
+    const amrex::Real& ax_horz,
+    const amrex::Real& ax_vert,
+    const amrex::Real& hcoord,
+    const amrex::Real& vcoord)
+{
+    const amrex::Real a = 0.5_rt * ax_horz;
+    const amrex::Real b = 0.5_rt * ax_vert;
+    const amrex::Real sq = std::sqrt(
+        ((hcoord * hcoord) / (a * a)) + ((vcoord * vcoord) / (b * b)));
+    const amrex::Real gh = hcoord / (a * a);
+    const amrex::Real gv = vcoord / (b * b);
+    const amrex::Real gnorm = std::sqrt((gh * gh) + (gv * gv));
+    if (gnorm < constants::EPS / amrex::max(a, b)) {
+        return amrex::min(a, b);
+    }
+    return (1.0_rt - sq) * sq / gnorm;
 }
 
 [[nodiscard]] AMREX_GPU_HOST_DEVICE bool is_point_within_planes(
@@ -176,6 +214,11 @@ ChannelBuilder::ChannelBuilder(CFDSim& sim)
     if (m_initialize_terrain) {
         m_sim.repo().declare_int_field("terrain_blank", 1, 1, 1);
         m_sim.io_manager().register_output_int_var("terrain_blank");
+        if (ib::read_koponen_ib_options().enabled) {
+            m_terrain_levelset = &m_sim.repo().declare_field(
+                ib::terrain_levelset_name, 1, 2, 1);
+            m_sim.io_manager().register_output_var(ib::terrain_levelset_name);
+        }
     }
     m_is_multiphase = pp.contains("water_level");
     if (m_is_multiphase) {
@@ -574,6 +617,65 @@ void ChannelBuilder::initialize_fields(int level, const amrex::Geometry& geom)
             }
         });
     amrex::Gpu::streamSynchronize();
+
+    if (m_terrain_levelset != nullptr) {
+        // Signed distance to the channel walls: union over segments
+        auto& phi_mfab = (*m_terrain_levelset)(level);
+        const auto& ls_arrs = phi_mfab.arrays();
+        amrex::ParallelFor(
+            phi_mfab, m_terrain_levelset->num_grow(),
+            [=] AMREX_GPU_DEVICE(int nbx, int i, int j, int k) {
+                const amrex::Real x = prob_lo[0] + ((i + 0.5_rt) * dx[0]);
+                const amrex::Real y = prob_lo[1] + ((j + 0.5_rt) * dx[1]);
+                const amrex::Real z = prob_lo[2] + ((k + 0.5_rt) * dx[2]);
+                amrex::Real phi = -constants::LARGE_NUM;
+                for (int seg = 0; seg < nseg; ++seg) {
+                    const auto& start = start_ptr[seg];
+                    const auto& end = end_ptr[seg];
+                    const auto local_dims = get_local_dimensions(
+                        x, y, z, start[0], start[1], start[2], end[0], end[1],
+                        end[2], dim0_s_ptr[seg], dim1_s_ptr[seg],
+                        dim2_s_ptr[seg], dim0_e_ptr[seg], dim1_e_ptr[seg],
+                        dim2_e_ptr[seg]);
+                    const auto local_coords = transform_to_local_coordinates(
+                        true, false, x, y, z, start[0], start[1], start[2],
+                        end[0], end[1], end[2]);
+                    amrex::Real phi_seg =
+                        (type_ptr[seg] == ChannelSegmentType::Ellipse)
+                            ? ellipse_distance(
+                                  local_dims[0], local_dims[1],
+                                  local_coords[1], local_coords[2])
+                            : trapezoid_distance(
+                                  local_dims[0], local_dims[1], local_dims[2],
+                                  local_coords[1], local_coords[2]);
+                    if (!is_point_within_planes(
+                            x, y, z, start[0], start[1], start[2], end[0],
+                            end[1], end[2])) {
+                        // Beyond the segment end planes
+                        const amrex::Real a = end[0] - start[0];
+                        const amrex::Real b = end[1] - start[1];
+                        const amrex::Real c = end[2] - start[2];
+                        const amrex::Real p1 = (a * (x - start[0])) +
+                                               (b * (y - start[1])) +
+                                               (c * (z - start[2]));
+                        const amrex::Real p2 = (a * (x - end[0])) +
+                                               (b * (y - end[1])) +
+                                               (c * (z - end[2]));
+                        const amrex::Real len =
+                            std::sqrt((a * a) + (b * b) + (c * c));
+                        phi_seg = amrex::min(
+                            phi_seg, amrex::min(p1, -p2) / len);
+                    }
+                    phi = amrex::max(phi, phi_seg);
+                }
+                if (multiphase) {
+                    phi = amrex::max(phi, z - land_level);
+                }
+                ls_arrs[nbx](i, j, k) = phi;
+            });
+        amrex::Gpu::streamSynchronize();
+        ib::finalize_terrain_levelset(phi_mfab, blank_mfab, geom);
+    }
 
     if (m_initialize_drag) {
         auto drag_arrs =

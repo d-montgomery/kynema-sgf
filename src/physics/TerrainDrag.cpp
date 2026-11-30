@@ -1,5 +1,6 @@
 #include "src/physics/TerrainDrag.H"
 #include "src/CFDSim.H"
+#include "src/equation_systems/icns/source_terms/KoponenIB.H"
 #include "AMReX_iMultiFab.H"
 #include "AMReX_MultiFabUtil.H"
 #include "AMReX_ParmParse.H"
@@ -52,6 +53,11 @@ TerrainDrag::TerrainDrag(CFDSim& sim)
     m_sim.io_manager().register_io_var("terrainz0");
     m_sim.io_manager().register_io_var("terrain_height");
     m_sim.io_manager().register_io_var("terrain_damping");
+    if (!m_terrain_is_waves && ib::read_koponen_ib_options().enabled) {
+        m_terrain_levelset = &m_sim.repo().declare_field(
+            ib::terrain_levelset_name, 1, 2, 1);
+        m_sim.io_manager().register_output_var(ib::terrain_levelset_name);
+    }
 
     m_terrain_blank.setVal(0);
     m_terrain_drag.setVal(0);
@@ -172,6 +178,25 @@ void TerrainDrag::initialize_fields(int level, const amrex::Geometry& geom)
             }
         });
     amrex::Gpu::streamSynchronize();
+    if (m_terrain_levelset != nullptr) {
+        // Vertical signed distance to the terrain surface
+        auto& phi_mfab = (*m_terrain_levelset)(level);
+        const auto& ls_arrs = phi_mfab.arrays();
+        amrex::ParallelFor(
+            phi_mfab, m_terrain_levelset->num_grow(),
+            [=] AMREX_GPU_DEVICE(int nbx, int i, int j, int k) {
+                const amrex::Real x = prob_lo[0] + ((i + 0.5_rt) * dx[0]);
+                const amrex::Real y = prob_lo[1] + ((j + 0.5_rt) * dx[1]);
+                const amrex::Real z = prob_lo[2] + ((k + 0.5_rt) * dx[2]);
+                ls_arrs[nbx](i, j, k) =
+                    z - interp::bilinear(
+                            xterrain_ptr, xterrain_ptr + xterrain_size,
+                            yterrain_ptr, yterrain_ptr + yterrain_size,
+                            zterrain_ptr, x, y);
+            });
+        amrex::Gpu::streamSynchronize();
+        ib::finalize_terrain_levelset(phi_mfab, blanking, geom);
+    }
     amrex::ParallelFor(
         blanking, [=] AMREX_GPU_DEVICE(int nbx, int i, int j, int k) {
             if ((levelBlanking[nbx](i, j, k, 0) == 0) && (k > 0) &&

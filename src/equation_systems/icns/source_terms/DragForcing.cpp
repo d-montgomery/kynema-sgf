@@ -1,4 +1,5 @@
 #include "src/equation_systems/icns/source_terms/DragForcing.H"
+#include "src/equation_systems/icns/source_terms/KoponenIB.H"
 #include "src/equation_systems/vof/volume_fractions.H"
 #include "src/utilities/IOManager.H"
 #include "AMReX_Gpu.H"
@@ -185,6 +186,43 @@ DragForcing::DragForcing(const CFDSim& sim)
     pp_abl.query("kappa", m_kappa);
     pp_abl.query("mo_gamma_m", m_gamma_m);
     pp_abl.query("mo_beta_m", m_beta_m);
+
+    if (ib::read_koponen_ib_options().enabled) {
+        if (m_terrain_is_waves) {
+            amrex::Abort(
+                "DragForcing.ib_method = koponen is not supported with "
+                "OceanWaves terrain");
+        }
+        if (sim.repo().int_field_exists("terrain_drag") && !m_is_laminar) {
+            amrex::Abort(
+                "DragForcing.ib_method = koponen requires "
+                "DragForcing.is_laminar = true when terrain_drag cells are "
+                "used (log-law wall drag is not supported)");
+        }
+        if (!sim.repo().field_exists(ib::terrain_levelset_name)) {
+            amrex::Abort(
+                "DragForcing.ib_method = koponen requires the "
+                "terrain_levelset field (ChannelBuilder or TerrainDrag)");
+        }
+        amrex::ParmParse pp_incflo("incflo");
+        int diffusion_type = 1;
+        pp_incflo.query("diffusion_type", diffusion_type);
+        if (diffusion_type == 0) {
+            amrex::Abort(
+                "DragForcing.ib_method = koponen requires "
+                "incflo.diffusion_type = 1 or 2");
+        }
+        amrex::ParmParse pp_vdiff("velocity_diffusion");
+        bool use_tensor_op = true;
+        pp_vdiff.query("use_tensor_operator", use_tensor_op);
+        if (!use_tensor_op) {
+            amrex::Abort(
+                "DragForcing.ib_method = koponen requires "
+                "velocity_diffusion.use_tensor_operator = true");
+        }
+        amrex::Print() << "DragForcing: using Koponen immersed boundary "
+                          "forcing\n";
+    }
 }
 
 DragForcing::~DragForcing() = default;

@@ -8,6 +8,7 @@
 #include "src/equation_systems/PDEHelpers.H"
 #include "src/equation_systems/DiffusionOps.H"
 #include "src/equation_systems/icns/icns.H"
+#include "src/equation_systems/icns/source_terms/KoponenIB.H"
 #include "src/utilities/console_io.H"
 #include "AMReX_REAL.H"
 
@@ -21,6 +22,7 @@ public:
     ICNSDiffTensorOp(
         PDEFields& fields, const bool has_overset, const bool mesh_mapping)
         : DiffSolverIface<amrex::MLTensorOp>(fields, has_overset, mesh_mapping)
+        , m_koponen(ib::read_koponen_ib_options())
     {
         this->m_solver->setDomainBC(
             diffusion::get_diffuse_tensor_bc(
@@ -46,6 +48,38 @@ public:
         amrex::MLMG mlmg(*this->m_applier);
         mlmg.apply(divtau.vec_ptrs(), this->m_pdefields.field.vec_ptrs());
     }
+
+    void linsys_solve(const amrex::Real dt) override
+    {
+        if (!m_koponen.enabled) {
+            DiffSolverIface<amrex::MLTensorOp>::linsys_solve(dt);
+            return;
+        }
+
+        // Koponen immersed boundary: implicit penalization of forced cells
+        auto& field = this->m_pdefields.field;
+        if (this->m_mesh_mapping || field.in_uniform_space()) {
+            amrex::Abort(
+                "DragForcing.ib_method = koponen does not support mesh "
+                "mapping");
+        }
+        this->setup_operator(*this->m_solver, 1.0_rt, dt, FieldState::New);
+        auto rhs_ptr = ib::setup_penalized_system(
+            this->m_pdefields.repo, field,
+            this->m_density.state(FieldState::New), *this->m_solver,
+            m_koponen);
+
+        amrex::MLMG mlmg(*this->m_solver);
+        this->setup_solver(mlmg);
+        mlmg.solve(
+            field.vec_ptrs(), rhs_ptr->vec_const_ptrs(),
+            this->m_options.rel_tol, this->m_options.abs_tol);
+
+        io::print_mlmg_info(field.name() + "_solve", mlmg);
+    }
+
+private:
+    ib::KoponenIBOptions m_koponen;
 };
 
 class ICNSDiffScalarOp

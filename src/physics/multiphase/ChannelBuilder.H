@@ -24,6 +24,23 @@ enum class ChannelVelocityProfile : std::uint8_t { Uniform, Linear, Parabolic };
     const amrex::Real& hcoord,
     const amrex::Real& vcoord);
 
+/* Signed distance to the trapezoid cross-section boundary (positive inside) */
+[[nodiscard]] AMREX_GPU_HOST_DEVICE amrex::Real trapezoid_distance(
+    const amrex::Real& top,
+    const amrex::Real& bottom,
+    const amrex::Real& height,
+    const amrex::Real& hcoord,
+    const amrex::Real& vcoord);
+
+/* First-order signed distance to the ellipse cross-section boundary (positive
+ * inside, exact for circles). Axes are full diameters as in ellipse().
+ */
+[[nodiscard]] AMREX_GPU_HOST_DEVICE amrex::Real ellipse_distance(
+    const amrex::Real& ax_horz,
+    const amrex::Real& ax_vert,
+    const amrex::Real& hcoord,
+    const amrex::Real& vcoord);
+
 /* Check if a point is within the bounding planes of a segment
  *  defined by start and end points.
  */
@@ -114,6 +131,9 @@ private:
     amrex::Real m_rho_init{1.0_rt};
     amrex::Real m_water_level{0.0_rt};
     amrex::Real m_land_level{0.0_rt};
+
+    // Signed distance field for DragForcing.ib_method = koponen
+    Field* m_terrain_levelset{nullptr};
 
     // Quantities for constructing channels
     amrex::Gpu::DeviceVector<ChannelSegmentType> m_type;

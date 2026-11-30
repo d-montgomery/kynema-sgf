@@ -70,6 +70,9 @@ private:
     Field& m_terrain_height;
     Field& m_terrain_damping;
 
+    // Signed distance field for DragForcing.ib_method = koponen
+    Field* m_terrain_levelset{nullptr};
+
     // Lateral Damping - X
     amrex::Real m_damp_east_slope{0.0_rt};
     amrex::Real m_damp_east_full{0.0_rt};
