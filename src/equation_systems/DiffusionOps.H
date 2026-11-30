@@ -6,6 +6,7 @@
 #include "src/equation_systems/SchemeTraits.H"
 #include "src/equation_systems/PDEOps.H"
 #include "src/equation_systems/PDEHelpers.H"
+#include "src/equation_systems/ImplicitIBForcing.H"
 #include "src/diffusion/diffusion.H"
 
 #include "AMReX_MLABecLaplacian.H"
@@ -59,6 +60,7 @@ public:
             if (m_mesh_mapping) {
                 diffusion::viscosity_to_uniform_space(b, m_pdefields.repo, lev);
             }
+            m_ib_forcing.modify_bcoeffs(lev, b);
             linop.setShearViscosity(lev, amrex::GetArrOfConstPtrs(b));
         }
     }
@@ -79,6 +81,7 @@ public:
             if (m_mesh_mapping) {
                 diffusion::viscosity_to_uniform_space(b, m_pdefields.repo, lev);
             }
+            m_ib_forcing.modify_bcoeffs(lev, b);
             linop.setBCoeffs(lev, amrex::GetArrOfConstPtrs(b));
         }
     }
@@ -96,6 +99,9 @@ protected:
     MLMGOptions m_options;
 
     bool m_mesh_mapping{false};
+
+    // Optional implicit immersed boundary forcing (terrain blanking)
+    ImplicitIBForcing m_ib_forcing;
 
     std::unique_ptr<LinOp> m_solver;
     std::unique_ptr<LinOp> m_applier;

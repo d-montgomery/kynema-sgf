@@ -223,6 +223,49 @@ Section: Momentum Sources
    The forcing coefficient is :math:`1/(\text{terrain_forcing_time_factor}\,\Delta t)`
    when :input_param:`DragForcing.terrain_use_original_implementation` is disabled.
 
+.. input_param:: DragForcing.terrain_implicit_forcing
+
+   **type:** Boolean, optional, default = false
+
+   Applies the blanked-cell forcing implicitly in the velocity diffusion solve
+   instead of as an explicit source term. The penalization
+   :math:`\rho K \chi (\mathbf{u} - \mathbf{u}_t)` with
+   :math:`K = 1/\epsilon` and :math:`\chi` the ``terrain_blank`` field is added
+   to the implicit operator, so solid cells hold :math:`\mathbf{u}_t = 0` to
+   within :math:`\epsilon` at the end of the solve. The wall is then located at
+   the center of the first solid cell. Requires
+   ``incflo.diffusion_type = 1`` or ``2``, and is not supported with mesh
+   mapping or wave terrain. The wall-drag model in the first fluid cell is not
+   affected.
+
+.. input_param:: DragForcing.terrain_wall_fraction
+
+   **type:** Boolean, optional, default = false
+
+   Requires :input_param:`DragForcing.terrain_implicit_forcing`. Divides the
+   diffusion face coefficient between a fluid and a solid cell by the wall
+   fraction :math:`\theta = \phi_f/(\phi_f - \phi_s)`, where :math:`\phi` is the
+   ``terrain_levelset`` signed distance computed by ``ChannelBuilder`` or
+   ``TerrainDrag``. This puts the wall at its actual location, which gives
+   first-order (or better) accuracy. With the tensor operator the cross terms
+   are scaled too, so ``velocity_diffusion.use_tensor_operator = false`` is
+   recommended.
+
+.. input_param:: DragForcing.terrain_implicit_epsilon
+
+   **type:** Real, optional, default = 1.0e-8
+
+   Penalization parameter :math:`\epsilon` for
+   :input_param:`DragForcing.terrain_implicit_forcing`.
+
+.. input_param:: DragForcing.terrain_min_wall_fraction
+
+   **type:** Real, optional, default = 0.1
+
+   Lower bound on the wall fraction :math:`\theta`, to keep the diffusion
+   operator well conditioned when the wall is very close to a fluid cell
+   center.
+
 .. input_param:: DragForcing.minimum_z0
 
    **type:** Real, optional, default = 1.0e-4

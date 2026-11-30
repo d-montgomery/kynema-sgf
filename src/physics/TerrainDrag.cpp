@@ -1,5 +1,6 @@
 #include "src/physics/TerrainDrag.H"
 #include "src/CFDSim.H"
+#include "src/equation_systems/ImplicitIBForcing.H"
 #include "AMReX_iMultiFab.H"
 #include "AMReX_MultiFabUtil.H"
 #include "AMReX_ParmParse.H"
@@ -52,6 +53,12 @@ TerrainDrag::TerrainDrag(CFDSim& sim)
     m_sim.io_manager().register_io_var("terrainz0");
     m_sim.io_manager().register_io_var("terrain_height");
     m_sim.io_manager().register_io_var("terrain_damping");
+
+    if (!m_terrain_is_waves && pde::ImplicitIBForcing::levelset_requested()) {
+        m_terrain_levelset =
+            &(sim.repo().declare_field("terrain_levelset", 1, 1, 1));
+        m_sim.io_manager().register_output_var("terrain_levelset");
+    }
 
     m_terrain_blank.setVal(0);
     m_terrain_drag.setVal(0);
@@ -149,6 +156,10 @@ void TerrainDrag::initialize_fields(int level, const amrex::Geometry& geom)
     auto levelz0 = terrainz0.arrays();
     auto levelheight = terrain_height.arrays();
     auto levelDamping = damping.arrays();
+    const bool compute_levelset = (m_terrain_levelset != nullptr);
+    const auto levelLevelset = compute_levelset
+                                   ? (*m_terrain_levelset)(level).arrays()
+                                   : amrex::MultiArray4<amrex::Real>();
 
     const auto uniform_z0 = m_uniform_z0;
     amrex::ParallelFor(
@@ -162,6 +173,9 @@ void TerrainDrag::initialize_fields(int level, const amrex::Geometry& geom)
                 yterrain_ptr + yterrain_size, zterrain_ptr, x, y);
             levelBlanking[nbx](i, j, k, 0) = static_cast<int>(z <= terrainHt);
             levelheight[nbx](i, j, k, 0) = terrainHt;
+            if (compute_levelset) {
+                levelLevelset[nbx](i, j, k, 0) = z - terrainHt;
+            }
 
             if (xrough_size > 0) {
                 levelz0[nbx](i, j, k, 0) = interp::bilinear(

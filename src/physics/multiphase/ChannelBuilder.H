@@ -77,6 +77,30 @@ transform_to_local_coordinates(
     const amrex::Real& end_y,
     const amrex::Real& end_z);
 
+/* Approximate signed distance to the wall of a channel segment (positive
+ *  inside the channel). Segment ends are treated as open, i.e., the distance
+ *  is measured to the lateral walls only within the bounding planes; outside
+ *  the planes the distance to the end plane is included and the sign is
+ *  negative.
+ */
+[[nodiscard]] AMREX_GPU_HOST_DEVICE amrex::Real segment_signed_distance(
+    const ChannelSegmentType& seg_type,
+    const amrex::Real& x,
+    const amrex::Real& y,
+    const amrex::Real& z,
+    const amrex::Real& start_x,
+    const amrex::Real& start_y,
+    const amrex::Real& start_z,
+    const amrex::Real& end_x,
+    const amrex::Real& end_y,
+    const amrex::Real& end_z,
+    const amrex::Real& dim0_s,
+    const amrex::Real& dim1_s,
+    const amrex::Real& dim2_s,
+    const amrex::Real& dim0_e,
+    const amrex::Real& dim1_e,
+    const amrex::Real& dim2_e);
+
 /* Channel segment geometry and velocity initialization physics. */
 
 class ChannelBuilder : public Physics::Register<ChannelBuilder>
@@ -111,6 +135,8 @@ private:
     bool m_zero_blanked_velocity{true};
     bool m_initialize_drag{false};
     bool m_terrain_fields_only{false};
+    // Compute terrain_levelset for the implicit IB wall-fraction treatment
+    bool m_compute_levelset{false};
     amrex::Real m_rho_init{1.0_rt};
     amrex::Real m_water_level{0.0_rt};
     amrex::Real m_land_level{0.0_rt};

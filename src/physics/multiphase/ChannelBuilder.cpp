@@ -1,5 +1,6 @@
 #include "src/physics/multiphase/ChannelBuilder.H"
 #include "src/physics/multiphase/MultiPhase.H"
+#include "src/equation_systems/ImplicitIBForcing.H"
 #include "src/utilities/math_ops.H"
 #include "src/utilities/constants.H"
 #include "src/utilities/IOManager.H"
@@ -166,6 +167,77 @@ transform_to_local_coordinates(
     return amrex::GpuArray<amrex::Real, 3>{{xloc, yloc, zloc}};
 }
 
+[[nodiscard]] AMREX_GPU_HOST_DEVICE amrex::Real segment_signed_distance(
+    const ChannelSegmentType& seg_type,
+    const amrex::Real& x,
+    const amrex::Real& y,
+    const amrex::Real& z,
+    const amrex::Real& start_x,
+    const amrex::Real& start_y,
+    const amrex::Real& start_z,
+    const amrex::Real& end_x,
+    const amrex::Real& end_y,
+    const amrex::Real& end_z,
+    const amrex::Real& dim0_s,
+    const amrex::Real& dim1_s,
+    const amrex::Real& dim2_s,
+    const amrex::Real& dim0_e,
+    const amrex::Real& dim1_e,
+    const amrex::Real& dim2_e)
+{
+    const auto dims = get_local_dimensions(
+        x, y, z, start_x, start_y, start_z, end_x, end_y, end_z, dim0_s,
+        dim1_s, dim2_s, dim0_e, dim1_e, dim2_e);
+    const auto loc = transform_to_local_coordinates(
+        true, false, x, y, z, start_x, start_y, start_z, end_x, end_y, end_z);
+    const amrex::Real yloc = loc[1];
+    const amrex::Real zloc = loc[2];
+
+    // Distance to the lateral walls in the cross-section plane
+    amrex::Real phi_cs = 0.0_rt;
+    if (seg_type == ChannelSegmentType::Ellipse) {
+        const amrex::Real ax =
+            amrex::max<amrex::Real>(0.5_rt * dims[0], constants::EPS);
+        const amrex::Real az =
+            amrex::max<amrex::Real>(0.5_rt * dims[1], constants::EPS);
+        const amrex::Real q =
+            std::sqrt(utils::powi(yloc / ax, 2) + utils::powi(zloc / az, 2));
+        const amrex::Real grad_q =
+            std::sqrt(
+                (yloc * yloc / utils::powi(ax, 4)) +
+                (zloc * zloc / utils::powi(az, 4))) /
+            amrex::max<amrex::Real>(q, constants::EPS);
+        phi_cs = (1.0_rt - q) / amrex::max<amrex::Real>(
+                                    grad_q, 1.0_rt / amrex::max(ax, az));
+    } else {
+        const amrex::Real half_ht = 0.5_rt * dims[2];
+        const amrex::Real c0 = 0.25_rt * (dims[0] + dims[1]);
+        const amrex::Real c1 =
+            (dims[1] - dims[0]) /
+            (2.0_rt * amrex::max<amrex::Real>(dims[2], constants::EPS));
+        phi_cs = amrex::min<amrex::Real>(
+            half_ht - std::abs(zloc),
+            (c0 - (c1 * zloc) - std::abs(yloc)) /
+                std::sqrt(1.0_rt + (c1 * c1)));
+    }
+
+    // Distance outside of the bounding planes
+    const amrex::Real a = end_x - start_x;
+    const amrex::Real b = end_y - start_y;
+    const amrex::Real c = end_z - start_z;
+    const amrex::Real seg_len = std::sqrt((a * a) + (b * b) + (c * c));
+    const amrex::Real sloc =
+        ((a * (x - start_x)) + (b * (y - start_y)) + (c * (z - start_z))) /
+        amrex::max<amrex::Real>(seg_len, constants::EPS);
+    const amrex::Real d_out =
+        amrex::max<amrex::Real>(-sloc, sloc - seg_len, 0.0_rt);
+    if (d_out > 0.0_rt) {
+        const amrex::Real d_cs = amrex::max<amrex::Real>(-phi_cs, 0.0_rt);
+        return -std::sqrt((d_out * d_out) + (d_cs * d_cs));
+    }
+    return phi_cs;
+}
+
 ChannelBuilder::ChannelBuilder(CFDSim& sim)
     : m_sim(sim), m_repo(sim.repo()), m_mesh(sim.mesh())
 {
@@ -176,6 +248,11 @@ ChannelBuilder::ChannelBuilder(CFDSim& sim)
     if (m_initialize_terrain) {
         m_sim.repo().declare_int_field("terrain_blank", 1, 1, 1);
         m_sim.io_manager().register_output_int_var("terrain_blank");
+        m_compute_levelset = pde::ImplicitIBForcing::levelset_requested();
+        if (m_compute_levelset) {
+            m_sim.repo().declare_field("terrain_levelset", 1, 1, 1);
+            m_sim.io_manager().register_output_var("terrain_levelset");
+        }
     }
     m_is_multiphase = pp.contains("water_level");
     if (m_is_multiphase) {
@@ -411,6 +488,12 @@ void ChannelBuilder::initialize_fields(int level, const amrex::Geometry& geom)
     const auto& phi_arrs =
         multiphase ? levelset_lev->arrays() : amrex::MultiArray4<amrex::Real>();
 
+    const bool compute_levelset = m_compute_levelset;
+    const auto& tls_arrs =
+        compute_levelset
+            ? m_repo.get_field("terrain_levelset")(level).arrays()
+            : amrex::MultiArray4<amrex::Real>();
+
     amrex::ParallelFor(
         blank_mfab, terrain_blank.num_grow(),
         [=] AMREX_GPU_DEVICE(int nbx, int i, int j, int k) {
@@ -420,6 +503,8 @@ void ChannelBuilder::initialize_fields(int level, const amrex::Geometry& geom)
 
             // Start with cell blanked
             bool outside_channel = true;
+            // Signed distance to terrain (positive in fluid)
+            amrex::Real phi_terrain = -constants::LARGE_NUM;
 
             // Loop through segments and determine if cell is within any channel
             // segment
@@ -435,6 +520,15 @@ void ChannelBuilder::initialize_fields(int level, const amrex::Geometry& geom)
                 const auto& dim2_e = dim2_e_ptr[seg];
                 const auto& velocity_profile = velocity_profile_ptr[seg];
                 const auto& flow_speed = flow_speed_ptr[seg];
+
+                if (compute_levelset) {
+                    phi_terrain = amrex::max<amrex::Real>(
+                        phi_terrain,
+                        segment_signed_distance(
+                            seg_type, x, y, z, start[0], start[1], start[2],
+                            end[0], end[1], end[2], dim0_s, dim1_s, dim2_s,
+                            dim0_e, dim1_e, dim2_e));
+                }
 
                 // Check if point is within bounding planes of segment start and
                 // end
@@ -567,10 +661,15 @@ void ChannelBuilder::initialize_fields(int level, const amrex::Geometry& geom)
 
                 // Above land level means unblanked
                 outside_channel = (z > land_level) ? false : outside_channel;
+                phi_terrain =
+                    amrex::max<amrex::Real>(phi_terrain, z - land_level);
             }
 
             if (initialize_terrain) {
                 blank_arrs[nbx](i, j, k) = static_cast<int>(outside_channel);
+            }
+            if (compute_levelset) {
+                tls_arrs[nbx](i, j, k) = phi_terrain;
             }
         });
     amrex::Gpu::streamSynchronize();

@@ -180,6 +180,12 @@ DragForcing::DragForcing(const CFDSim& sim)
         // i.e., too small to be resolved with cell blanking
         pp.query("wave_model_inviscid_form_drag", m_apply_MOSD);
     }
+    pp.query("terrain_implicit_forcing", m_implicit_forcing);
+    if (m_implicit_forcing && m_terrain_is_waves) {
+        amrex::Abort(
+            "DragForcing.terrain_implicit_forcing is not supported for wave "
+            "terrain");
+    }
     pp_abl.query("wall_het_model", m_wall_het_model);
     pp_abl.query("monin_obukhov_length", m_monin_obukhov_length);
     pp_abl.query("kappa", m_kappa);
@@ -301,6 +307,8 @@ void DragForcing::operator()(
     const int is_laminar = m_is_laminar ? 1 : 0;
     const int limit_terrain_temporal = m_limit_terrain_temporal ? 1 : 0;
     const int do_original_terrain = m_do_original_terrain ? 1 : 0;
+    // Implicit forcing: blanked cells are handled in the diffusion solve
+    const amrex::Real blank_factor = m_implicit_forcing ? 0.0_rt : 1.0_rt;
 
     amrex::ParallelFor(
         src_term, amrex::IntVect(0), AMREX_SPACEDIM,
@@ -439,7 +447,8 @@ void DragForcing::operator()(
                                                     : target_w;
 
             src_arrs[nbx](i, j, k, n) -=
-                (CdM_m * (vel_n - target_n) * blank_arrs[nbx](i, j, k));
+                (blank_factor * CdM_m * (vel_n - target_n) *
+                 blank_arrs[nbx](i, j, k));
 
             if (has_terrain_drag != 0) {
                 amrex::Real drag_force_n = 0.0_rt;

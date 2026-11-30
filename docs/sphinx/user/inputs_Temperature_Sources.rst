@@ -29,6 +29,46 @@ Section: Temperature Sources
    This value modifies the time scale of the BC forcing component of DragTempForcing relative to
    the time step size.
 
+.. input_param:: DragTempForcing.soil_temperature
+
+   **type:** Real, optional, default = 300.0
+
+   Target temperature in blanked (terrain) cells.
+
+.. input_param:: DragTempForcing.terrain_implicit_forcing
+
+   **type:** Boolean, optional, default = false
+
+   Applies the blanked-cell temperature forcing implicitly in the temperature
+   diffusion solve, analogous to :input_param:`DragForcing.terrain_implicit_forcing`,
+   with target :input_param:`DragTempForcing.soil_temperature`.
+
+.. input_param:: DragTempForcing.terrain_wall_fraction
+
+   **type:** Boolean, optional, default = false
+
+   Analogous to :input_param:`DragForcing.terrain_wall_fraction` for temperature.
+
+.. input_param:: DragTempForcing.terrain_wall_bc
+
+   **type:** String, optional, default = dirichlet
+
+   Wall condition for :input_param:`DragTempForcing.terrain_wall_fraction`:
+   ``dirichlet`` (wall at the soil temperature) or ``adiabatic`` (zero
+   diffusive flux through fluid-solid faces).
+
+.. input_param:: DragTempForcing.terrain_implicit_epsilon
+
+   **type:** Real, optional, default = 1.0e-6
+
+   Penalization parameter for :input_param:`DragTempForcing.terrain_implicit_forcing`.
+
+.. input_param:: DragTempForcing.terrain_min_wall_fraction
+
+   **type:** Real, optional, default = 0.1
+
+   Lower bound on the wall fraction for temperature.
+
 
 The following list of inputs are used with the `Temperature.source_terms = PerturbationForcing` option to add perturbation to the 
 temperature field to generate flow structures for LES when the inflow data is coarse or uniform flow condition. Not 

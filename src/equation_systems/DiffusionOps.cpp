@@ -18,6 +18,7 @@ DiffSolverIface<LinOp>::DiffSolverIface(
     , m_density(fields.repo.get_field("density"))
     , m_options(prefix, m_pdefields.field.name() + "_" + prefix)
     , m_mesh_mapping(mesh_mapping)
+    , m_ib_forcing(fields.repo, fields.field.name(), mesh_mapping)
 {
     amrex::LPInfo isolve = m_options.lpinfo();
     amrex::LPInfo iapply;
@@ -94,6 +95,9 @@ void DiffSolverIface<LinOp>::set_acoeffs(LinOp& linop, const FieldState fstate)
                 (*rho_times_detJ)(lev), density(lev), 0, (*mesh_detJ)(lev), 0,
                 0, 1, m_density.num_grow()[0]);
             linop.setACoeffs(lev, (*rho_times_detJ)(lev));
+        } else if (m_ib_forcing.active()) {
+            linop.setACoeffs(
+                lev, m_ib_forcing.penalized_acoeffs(lev, density(lev)));
         } else {
             linop.setACoeffs(lev, density(lev));
         }
@@ -137,6 +141,10 @@ void DiffSolverIface<LinOp>::linsys_solve_impl()
                 rhs_arrs[nbx](i, j, k, n) =
                     rho_arrs[nbx](i, j, k) * fld_arrs[nbx](i, j, k, n);
             });
+        if (m_ib_forcing.active()) {
+            m_ib_forcing.modify_solution_and_rhs(
+                lev, density(lev), field(lev), rhs);
+        }
     }
     amrex::Gpu::streamSynchronize();
 

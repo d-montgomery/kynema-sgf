@@ -35,6 +35,11 @@ Currently, this is done by including the `DragForcing` source term in
    such as TerrainDrag, but ChannelBuilder is still used for setting up the initial
    velocity field.
 
+   When :input_param:`DragForcing.terrain_wall_fraction` or
+   :input_param:`DragTempForcing.terrain_wall_fraction` is enabled, the
+   ``terrain_levelset`` field (signed distance to the channel walls, positive
+   inside the channels) is also computed. Segment ends are treated as open.
+
 .. input_param:: ChannelBuilder.initialize_velocity
 
    **type:** Bool, optional, default = true

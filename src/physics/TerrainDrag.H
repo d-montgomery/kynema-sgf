@@ -69,6 +69,8 @@ private:
     Field& m_terrainz0;
     Field& m_terrain_height;
     Field& m_terrain_damping;
+    // Signed distance to terrain (implicit IB wall-fraction treatment)
+    Field* m_terrain_levelset{nullptr};
 
     // Lateral Damping - X
     amrex::Real m_damp_east_slope{0.0_rt};

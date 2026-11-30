@@ -21,6 +21,7 @@ DragTempForcing::DragTempForcing(const CFDSim& sim)
     pp.query("drag_coefficient", m_drag_coefficient);
     pp.query("soil_temperature", m_soil_temperature);
     pp.query("bc_forcing_time_factor", m_forcing_time_factor);
+    pp.query("terrain_implicit_forcing", m_implicit_forcing);
     amrex::ParmParse pp_abl("ABL");
     pp_abl.query("wall_het_model", m_wall_het_model);
     pp_abl.query("monin_obukhov_length", m_monin_obukhov_length);
@@ -81,6 +82,8 @@ void DragTempForcing::operator()(
     const amrex::Real cd_max = 10.0_rt;
     const amrex::Real T0 = m_soil_temperature;
     const amrex::Real time_factor = m_forcing_time_factor;
+    // Implicit forcing: blanked cells are handled in the diffusion solve
+    const amrex::Real blank_factor = m_implicit_forcing ? 0.0_rt : 1.0_rt;
 
     auto const& src_arrs = src_term.arrays();
 
@@ -119,7 +122,7 @@ void DragTempForcing::operator()(
             const amrex::Real Cd = amrex::min<amrex::Real>(
                 drag_coefficient / (m + tiny), cd_max / dx[2]);
             src_arrs[nbx](i, j, k, 0) -=
-                ((Cd * (theta - T0) * blank(i, j, k, 0)) +
+                ((blank_factor * Cd * (theta - T0) * blank(i, j, k, 0)) +
                  (bc_forcing_t * drag(i, j, k)));
         });
 }

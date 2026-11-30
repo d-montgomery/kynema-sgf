@@ -1,6 +1,7 @@
 target_sources(${kynema_sgf_lib_name} PRIVATE
   PDEBase.cpp
   DiffusionOps.cpp
+  ImplicitIBForcing.cpp
   )
 
 add_subdirectory(icns)

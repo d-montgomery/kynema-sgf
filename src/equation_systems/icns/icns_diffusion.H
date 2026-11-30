@@ -60,6 +60,7 @@ public:
         , m_density(fields.repo.get_field("density"))
         , m_options(prefix, m_pdefields.field.name() + "_" + prefix)
         , m_mesh_mapping(mesh_mapping)
+        , m_ib_forcing(fields.repo, fields.field.name(), mesh_mapping)
     {
         amrex::LPInfo isolve = m_options.lpinfo();
         amrex::LPInfo iapply;
@@ -148,6 +149,9 @@ public:
                     (*rho_times_detJ)(lev), density(lev), 0, (*mesh_detJ)(lev),
                     0, 0, 1, m_density.num_grow()[0]);
                 m_applier_scalar->setACoeffs(lev, (*rho_times_detJ)(lev));
+            } else if (m_ib_forcing.active()) {
+                m_applier_scalar->setACoeffs(
+                    lev, m_ib_forcing.penalized_acoeffs(lev, density(lev)));
             } else {
                 m_applier_scalar->setACoeffs(lev, density(lev));
             }
@@ -158,6 +162,7 @@ public:
             if (m_mesh_mapping) {
                 diffusion::viscosity_to_uniform_space(b, repo, lev);
             }
+            m_ib_forcing.modify_bcoeffs(lev, b);
             m_applier_scalar->setBCoeffs(lev, amrex::GetArrOfConstPtrs(b));
         }
 
@@ -198,6 +203,9 @@ public:
                     (*rho_times_detJ)(lev), density(lev), 0, (*mesh_detJ)(lev),
                     0, 0, 1, m_density.num_grow()[0]);
                 m_solver_scalar->setACoeffs(lev, (*rho_times_detJ)(lev));
+            } else if (m_ib_forcing.active()) {
+                m_solver_scalar->setACoeffs(
+                    lev, m_ib_forcing.penalized_acoeffs(lev, density(lev)));
             } else {
                 m_solver_scalar->setACoeffs(lev, density(lev));
             }
@@ -208,6 +216,7 @@ public:
             if (m_mesh_mapping) {
                 diffusion::viscosity_to_uniform_space(b, repo, lev);
             }
+            m_ib_forcing.modify_bcoeffs(lev, b);
             m_solver_scalar->setBCoeffs(lev, amrex::GetArrOfConstPtrs(b));
         }
 
@@ -225,6 +234,10 @@ public:
                     rhs_arrs[nbx](i, j, k, n) =
                         rho_arrs[nbx](i, j, k) * fld_arrs[nbx](i, j, k, n);
                 });
+            if (m_ib_forcing.active()) {
+                m_ib_forcing.modify_solution_and_rhs(
+                    lev, density(lev), m_pdefields.field(lev), rhs);
+            }
         }
         amrex::Gpu::streamSynchronize();
 
@@ -242,6 +255,7 @@ protected:
     Field& m_density;
     MLMGOptions m_options;
     bool m_mesh_mapping{false};
+    ImplicitIBForcing m_ib_forcing;
 
     std::unique_ptr<amrex::MLABecLaplacian> m_solver_scalar;
     std::unique_ptr<amrex::MLABecLaplacian> m_applier_scalar;
@@ -259,6 +273,7 @@ public:
         , m_density(fields.repo.get_field("density"))
         , m_options(prefix, m_pdefields.field.name() + "_" + prefix)
         , m_mesh_mapping(mesh_mapping)
+        , m_ib_forcing(fields.repo, fields.field.name(), mesh_mapping)
     {
         amrex::LPInfo isolve = m_options.lpinfo();
         amrex::LPInfo iapply;
@@ -344,6 +359,10 @@ public:
                 if (m_mesh_mapping) {
                     m_applier_scalar[i]->setACoeffs(
                         lev, (*rho_times_detJ)(lev));
+                } else if (m_ib_forcing.active()) {
+                    m_applier_scalar[i]->setACoeffs(
+                        lev,
+                        m_ib_forcing.penalized_acoeffs(lev, density(lev)));
                 } else {
                     m_applier_scalar[i]->setACoeffs(lev, density(lev));
                 }
@@ -355,6 +374,7 @@ public:
                 if (m_mesh_mapping) {
                     diffusion::viscosity_to_uniform_space(b, repo, lev);
                 }
+                m_ib_forcing.modify_bcoeffs(lev, b);
 
                 m_applier_scalar[i]->setBCoeffs(
                     lev, amrex::GetArrOfConstPtrs(b));
@@ -409,6 +429,10 @@ public:
                 // A coeffs
                 if (m_mesh_mapping) {
                     m_solver_scalar[i]->setACoeffs(lev, (*rho_times_detJ)(lev));
+                } else if (m_ib_forcing.active()) {
+                    m_solver_scalar[i]->setACoeffs(
+                        lev,
+                        m_ib_forcing.penalized_acoeffs(lev, density(lev)));
                 } else {
                     m_solver_scalar[i]->setACoeffs(lev, density(lev));
                 }
@@ -419,6 +443,7 @@ public:
                 if (m_mesh_mapping) {
                     diffusion::viscosity_to_uniform_space(b, repo, lev);
                 }
+                m_ib_forcing.modify_bcoeffs(lev, b);
 
                 m_solver_scalar[i]->setBCoeffs(
                     lev, amrex::GetArrOfConstPtrs(b));
@@ -439,6 +464,10 @@ public:
                     rhs_arrs[nbx](i, j, k, n) =
                         rho_arrs[nbx](i, j, k) * fld_arrs[nbx](i, j, k, n);
                 });
+            if (m_ib_forcing.active()) {
+                m_ib_forcing.modify_solution_and_rhs(
+                    lev, density(lev), m_pdefields.field(lev), rhs);
+            }
         }
         amrex::Gpu::streamSynchronize();
 
@@ -463,6 +492,7 @@ protected:
     Field& m_density;
     MLMGOptions m_options;
     bool m_mesh_mapping{false};
+    ImplicitIBForcing m_ib_forcing;
 
     amrex::Array<std::unique_ptr<amrex::MLABecLaplacian>, AMREX_SPACEDIM>
         m_solver_scalar;

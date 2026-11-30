@@ -14,6 +14,10 @@ TerrainDrag has two operation modes:
    active and the ``vof`` field is not present. In this mode, terrain blanking
    and drag markers are constructed from wave fields.
 
+In terrain-file mode, when :input_param:`DragForcing.terrain_wall_fraction` or
+:input_param:`DragTempForcing.terrain_wall_fraction` is enabled, the
+``terrain_levelset`` field :math:`\phi = z - h(x,y)` is also computed.
+
 .. input_param:: TerrainDrag.terrain_file
 
    **type:** String, optional, default = ``terrain.amrwind``

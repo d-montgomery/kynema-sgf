@@ -40,6 +40,8 @@ private:
     amrex::Real m_beta_h{16.0_rt};
     amrex::Real m_soil_temperature{300};
     amrex::Real m_forcing_time_factor{5.0_rt};
+    // Blanked-cell forcing is applied implicitly in the diffusion solve
+    bool m_implicit_forcing{false};
     amrex::Vector<amrex::Real> m_gravity{0.0_rt, 0.0_rt, -9.81_rt};
 };
 

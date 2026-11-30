@@ -225,4 +225,46 @@ TEST_F(ChannelBuilderTest, transform_to_local_coordinates)
     EXPECT_NEAR(both_z_only[2], 0.5_rt, m_tol);
 }
 
+TEST_F(ChannelBuilderTest, segment_signed_distance)
+{
+    using kynema_sgf::channelbuilder::ChannelSegmentType;
+    using kynema_sgf::channelbuilder::segment_signed_distance;
+    // Segment from (0, 0, 0) to (10, 0, 0)
+    const auto trap = [](amrex::Real x, amrex::Real y, amrex::Real z,
+                         amrex::Real top, amrex::Real bottom,
+                         amrex::Real height) {
+        return segment_signed_distance(
+            ChannelSegmentType::Trapezoid, x, y, z, 0.0_rt, 0.0_rt, 0.0_rt,
+            10.0_rt, 0.0_rt, 0.0_rt, top, bottom, height, top, bottom, height);
+    };
+
+    // Rectangular cross-section: |y| <= 2, |z| <= 1
+    EXPECT_NEAR(trap(5.0_rt, 0.5_rt, 0.2_rt, 4.0_rt, 4.0_rt, 2.0_rt), 0.8_rt, m_tol);
+    EXPECT_NEAR(trap(5.0_rt, 1.9_rt, 0.0_rt, 4.0_rt, 4.0_rt, 2.0_rt), 0.1_rt, m_tol);
+    EXPECT_NEAR(trap(5.0_rt, 0.0_rt, 1.5_rt, 4.0_rt, 4.0_rt, 2.0_rt), -0.5_rt, m_tol);
+    // Outside of the end plane
+    EXPECT_NEAR(trap(12.0_rt, 0.0_rt, 0.0_rt, 4.0_rt, 4.0_rt, 2.0_rt), -2.0_rt, m_tol);
+    EXPECT_NEAR(
+        trap(12.0_rt, 0.0_rt, 1.5_rt, 4.0_rt, 4.0_rt, 2.0_rt),
+        -std::sqrt(4.25_rt), m_tol);
+
+    // Trapezoid: distance to slanted side wall and zero on the corner
+    EXPECT_NEAR(
+        trap(5.0_rt, 0.0_rt, 0.0_rt, 2.0_rt, 4.0_rt, 6.0_rt),
+        9.0_rt / std::sqrt(37.0_rt), m_tol);
+    EXPECT_NEAR(trap(5.0_rt, 2.0_rt, -3.0_rt, 2.0_rt, 4.0_rt, 6.0_rt), 0.0_rt, m_tol);
+
+    // Ellipse with horizontal axis 6 and vertical axis 4
+    const auto ell = [](amrex::Real x, amrex::Real y, amrex::Real z) {
+        return segment_signed_distance(
+            ChannelSegmentType::Ellipse, x, y, z, 0.0_rt, 0.0_rt, 0.0_rt,
+            10.0_rt, 0.0_rt, 0.0_rt, 6.0_rt, 4.0_rt, 0.0_rt, 6.0_rt, 4.0_rt,
+            0.0_rt);
+    };
+    EXPECT_NEAR(ell(5.0_rt, 0.0_rt, 1.9_rt), 0.1_rt, m_tol);
+    EXPECT_NEAR(ell(5.0_rt, 2.5_rt, 0.0_rt), 0.5_rt, m_tol);
+    EXPECT_NEAR(ell(5.0_rt, 0.0_rt, 2.5_rt), -0.5_rt, m_tol);
+    EXPECT_GT(ell(5.0_rt, 0.0_rt, 0.0_rt), 0.0_rt);
+}
+
 } // namespace kynema_sgf_tests

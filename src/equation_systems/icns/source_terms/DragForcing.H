@@ -63,6 +63,8 @@ private:
     bool m_limit_terrain_original{false};
     bool m_limit_terrain_temporal{false};
     bool m_do_original_terrain{false};
+    // Blanked-cell forcing is applied implicitly in the diffusion solve
+    bool m_implicit_forcing{false};
     std::string m_wall_het_model{"none"};
     amrex::Real m_monin_obukhov_length{constants::LARGE_NUM};
     amrex::Real m_kappa{0.41_rt};
