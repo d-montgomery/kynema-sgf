@@ -195,9 +195,11 @@ DragForcing::DragForcing(const CFDSim& sim)
         }
         if (sim.repo().int_field_exists("terrain_drag") && !m_is_laminar) {
             amrex::Abort(
-                "DragForcing.ib_method = koponen requires "
-                "DragForcing.is_laminar = true when terrain_drag cells are "
-                "used (log-law wall drag is not supported)");
+                "DragForcing.ib_method = koponen does not use terrain_drag "
+                "cells for the log-law wall drag; set "
+                "DragForcing.ib_wall_model = log_law or rough_wall and "
+                "initialize_drag_cells = false (or DragForcing.is_laminar = "
+                "true)");
         }
         if (!sim.repo().field_exists(ib::terrain_levelset_name)) {
             amrex::Abort(

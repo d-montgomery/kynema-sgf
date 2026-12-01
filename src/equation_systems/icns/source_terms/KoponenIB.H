@@ -1,6 +1,7 @@
 #ifndef KOPONENIB_H
 #define KOPONENIB_H
 
+#include <cmath>
 #include <memory>
 #include <string>
 
@@ -17,6 +18,12 @@
  * signed distance field ``terrain_levelset`` (fluid > 0, solid < 0). Solid
  * cells have a zero target. The targets are imposed implicitly through a
  * penalty term in the velocity diffusion solve.
+ *
+ * With ``DragForcing.ib_wall_model = log_law`` the components tangential to
+ * each interpolation direction follow the log law, u ~ ln(d/z0), instead of
+ * the linear no-slip profile. With ``rough_wall`` they follow Reichardt's
+ * smooth-wall law shifted by a roughness function of z0+, which is valid from
+ * the viscous sublayer to the log region and from smooth to fully rough walls.
  */
 namespace kynema_sgf::ib {
 
@@ -30,6 +37,13 @@ struct KoponenIBOptions
     amrex::Real penalty{1.0e6_rt};
     bool quadratic{false};
     amrex::Real min_fraction{0.0_rt};
+    // Roughness length for the log-law wall model (0 means no wall model)
+    amrex::Real wall_model_z0{0.0_rt};
+    // Rough-wall law: roughness length, von Karman constant, dynamic viscosity
+    bool rough_wall{false};
+    amrex::Real rough_wall_z0{0.0_rt};
+    amrex::Real kappa{0.41_rt};
+    amrex::Real mu{0.0_rt};
 };
 
 /* Read and validate the ``DragForcing.ib_*`` input flags */
@@ -65,6 +79,11 @@ struct KoponenStencil
     amrex::GpuArray<int, 3> step{{0, 0, 0}};
     amrex::GpuArray<amrex::Real, 3> c1{{0.0_rt, 0.0_rt, 0.0_rt}};
     amrex::GpuArray<amrex::Real, 3> c2{{0.0_rt, 0.0_rt, 0.0_rt}};
+    // Coefficients for the components tangential to the direction
+    amrex::GpuArray<amrex::Real, 3> ct1{{0.0_rt, 0.0_rt, 0.0_rt}};
+    amrex::GpuArray<amrex::Real, 3> ct2{{0.0_rt, 0.0_rt, 0.0_rt}};
+    // Wall distance of the forcing cell along the direction
+    amrex::GpuArray<amrex::Real, 3> dist{{0.0_rt, 0.0_rt, 0.0_rt}};
 };
 
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE KoponenStencil koponen_stencil(
@@ -74,7 +93,8 @@ AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE KoponenStencil koponen_stencil(
     const int k,
     amrex::GpuArray<amrex::Real, AMREX_SPACEDIM> const& dx,
     const bool quadratic,
-    const amrex::Real min_fraction)
+    const amrex::Real min_fraction,
+    const amrex::Real wall_model_z0 = 0.0_rt)
 {
     KoponenStencil st;
     const amrex::Real phi_f = phi(i, j, k);
@@ -129,10 +149,24 @@ AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE KoponenStencil koponen_stencil(
                 c1 = 2.0_rt * theta / (theta + 1.0_rt);
                 c2 = -theta / (theta + 2.0_rt);
             }
+            amrex::Real ct1 = c1;
+            amrex::Real ct2 = c2;
+            if (wall_model_z0 > 0.0_rt) {
+                // Log law through F2: u_F = u_F2 ln(d_F/z0) / ln(d_F2/z0)
+                const amrex::Real d_f = theta * dx[d];
+                ct1 = (d_f > wall_model_z0)
+                          ? std::log(d_f / wall_model_z0) /
+                                std::log((d_f + dx[d]) / wall_model_z0)
+                          : 0.0_rt;
+                ct2 = 0.0_rt;
+            }
             st.dir[st.ndir] = d;
             st.step[st.ndir] = s;
             st.c1[st.ndir] = c1;
             st.c2[st.ndir] = c2;
+            st.ct1[st.ndir] = ct1;
+            st.ct2[st.ndir] = ct2;
+            st.dist[st.ndir] = theta * dx[d];
             ++st.ndir;
         }
     }
@@ -158,13 +192,108 @@ AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE amrex::Real koponen_target(
         const int di = (d == 0) ? -s : 0;
         const int dj = (d == 1) ? -s : 0;
         const int dk = (d == 2) ? -s : 0;
-        target += st.c1[m] * vel(i + di, j + dj, k + dk, n);
-        if (st.c2[m] != 0.0_rt) {
-            target += st.c2[m] *
-                      vel(i + (2 * di), j + (2 * dj), k + (2 * dk), n);
+        const amrex::Real c1 = (n == d) ? st.c1[m] : st.ct1[m];
+        const amrex::Real c2 = (n == d) ? st.c2[m] : st.ct2[m];
+        target += c1 * vel(i + di, j + dj, k + dk, n);
+        if (c2 != 0.0_rt) {
+            target += c2 * vel(i + (2 * di), j + (2 * dj), k + (2 * dk), n);
         }
     }
     return target / static_cast<amrex::Real>(st.ndir);
+}
+
+/* Rough-wall law u+(y+, z0+): Reichardt's smooth-wall law minus the roughness
+ * function dU+ = ln(1 + z0+/z0s+)/kappa (Colebrook-type). z0s+ is the
+ * equivalent z0+ of the smooth law, so for z0+ >> z0s+ the log region is
+ * exactly u+ = ln(y/z0)/kappa. Values below zero (inside the roughness layer)
+ * are clipped.
+ */
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE amrex::Real rough_wall_uplus(
+    const amrex::Real yplus, const amrex::Real z0plus, const amrex::Real kappa)
+{
+    constexpr amrex::Real c_r = 7.8_rt;
+    const amrex::Real u_smooth =
+        std::log(1.0_rt + (kappa * yplus)) / kappa +
+        c_r * (1.0_rt - std::exp(-yplus / 11.0_rt) -
+               (yplus / 11.0_rt) * std::exp(-yplus / 3.0_rt));
+    const amrex::Real z0s = std::exp(-kappa * c_r) / kappa;
+    const amrex::Real du = std::log(1.0_rt + (z0plus / z0s)) / kappa;
+    return amrex::max(u_smooth - du, 0.0_rt);
+}
+
+/* Ratio u(d_f)/u(d_2) of the rough-wall law, with the friction velocity
+ * solved from the tangential speed at d_2. The laminar limit is d_f/d_2.
+ */
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE amrex::Real rough_wall_ratio(
+    const amrex::Real d_f,
+    const amrex::Real d_2,
+    const amrex::Real speed,
+    const amrex::Real nu,
+    const amrex::Real z0,
+    const amrex::Real kappa)
+{
+    if (speed <= 0.0_rt) {
+        return d_f / d_2;
+    }
+    const auto resid = [=](const amrex::Real utau) {
+        return utau * rough_wall_uplus(d_2 * utau / nu, z0 * utau / nu,
+                                       kappa) -
+               speed;
+    };
+    // Bracket the root starting from the viscous-sublayer estimate
+    amrex::Real lo = 0.0_rt;
+    amrex::Real hi = std::sqrt(nu * speed / d_2);
+    for (int it = 0; (it < 64) && (resid(hi) < 0.0_rt); ++it) {
+        lo = hi;
+        hi *= 2.0_rt;
+    }
+    if (resid(hi) < 0.0_rt) {
+        // d_2 is inside the roughness layer
+        return 0.0_rt;
+    }
+    for (int it = 0; it < 40; ++it) {
+        const amrex::Real mid = 0.5_rt * (lo + hi);
+        if (resid(mid) < 0.0_rt) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    const amrex::Real utau = 0.5_rt * (lo + hi);
+    return utau * rough_wall_uplus(d_f * utau / nu, z0 * utau / nu, kappa) /
+           speed;
+}
+
+/* Replace the tangential coefficients of a forcing cell with the rough-wall
+ * law ratio, using the tangential speed at the interpolation point F2.
+ */
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE void apply_rough_wall_law(
+    KoponenStencil& st,
+    amrex::Array4<amrex::Real const> const& vel,
+    const int i,
+    const int j,
+    const int k,
+    amrex::GpuArray<amrex::Real, AMREX_SPACEDIM> const& dx,
+    const amrex::Real nu,
+    const amrex::Real z0,
+    const amrex::Real kappa)
+{
+    for (int m = 0; m < st.ndir; ++m) {
+        const int d = st.dir[m];
+        const int s = st.step[m];
+        const int i2 = i - ((d == 0) ? s : 0);
+        const int j2 = j - ((d == 1) ? s : 0);
+        const int k2 = k - ((d == 2) ? s : 0);
+        amrex::Real speed2 = 0.0_rt;
+        for (int n = 0; n < AMREX_SPACEDIM; ++n) {
+            if (n != d) {
+                speed2 += vel(i2, j2, k2, n) * vel(i2, j2, k2, n);
+            }
+        }
+        st.ct1[m] = rough_wall_ratio(
+            st.dist[m], st.dist[m] + dx[d], std::sqrt(speed2), nu, z0, kappa);
+        st.ct2[m] = 0.0_rt;
+    }
 }
 
 } // namespace kynema_sgf::ib

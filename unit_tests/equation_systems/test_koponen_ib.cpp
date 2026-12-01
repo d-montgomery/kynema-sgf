@@ -119,6 +119,117 @@ TEST_F(KoponenIBTest, diagonal_wall_averages_directions)
         2.0 * off, tol);
 }
 
+TEST_F(KoponenIBTest, flat_wall_log_law)
+{
+    // Wall on the k = 0 low face; the forcing cell is at d = 0.5 dz
+    const amrex::Real z0 = 0.01;
+    amrex::FArrayBox phi(test_box, 1, amrex::The_Pinned_Arena());
+    amrex::FArrayBox vel(test_box, 3, amrex::The_Pinned_Arena());
+    fill_host(phi, [](int, int, int k, int) { return k + 0.5; });
+    // Log-law tangential profile, linear wall-normal profile
+    fill_host(vel, [=](int, int, int k, int n) {
+        const amrex::Real d = k + 0.5;
+        return (n == 2) ? 2.0 * d : (n + 1.0) * std::log(d / z0);
+    });
+
+    const auto st = kynema_sgf::ib::koponen_stencil(
+        phi.const_array(), 1, 1, 0, unit_dx(), false, 0.0, z0);
+    ASSERT_EQ(st.ndir, 1);
+    EXPECT_NEAR(st.c1[0], 1.0 / 3.0, tol);
+    EXPECT_NEAR(
+        st.ct1[0], std::log(0.5 / z0) / std::log(1.5 / z0), tol);
+    for (int n = 0; n < 2; ++n) {
+        EXPECT_NEAR(
+            kynema_sgf::ib::koponen_target(st, vel.const_array(), 1, 1, 0, n),
+            (n + 1.0) * std::log(0.5 / z0), tol);
+    }
+    EXPECT_NEAR(
+        kynema_sgf::ib::koponen_target(st, vel.const_array(), 1, 1, 0, 2),
+        1.0, tol);
+
+    // Forcing cell closer to the wall than z0: zero tangential target
+    const auto st_rough = kynema_sgf::ib::koponen_stencil(
+        phi.const_array(), 1, 1, 0, unit_dx(), false, 0.0, 0.6);
+    EXPECT_NEAR(st_rough.ct1[0], 0.0, tol);
+}
+
+TEST_F(KoponenIBTest, rough_wall_law_limits)
+{
+    namespace ib = kynema_sgf::ib;
+    const amrex::Real kappa = 0.41;
+    // Smooth wall: viscous sublayer u+ = y+
+    EXPECT_NEAR(ib::rough_wall_uplus(0.1, 0.0, kappa), 0.1, 1.0e-4);
+    // Fully rough log region: u+ = ln(y/z0)/kappa
+    EXPECT_NEAR(
+        ib::rough_wall_uplus(1.0e5, 100.0, kappa), std::log(1.0e3) / kappa,
+        5.0e-3);
+    // Inside the roughness layer the velocity is zero
+    EXPECT_NEAR(ib::rough_wall_uplus(10.0, 100.0, kappa), 0.0, tol);
+}
+
+TEST_F(KoponenIBTest, rough_wall_ratio_recovers_utau)
+{
+    namespace ib = kynema_sgf::ib;
+    const amrex::Real kappa = 0.41;
+    const amrex::Real nu = 1.0e-5;
+    const amrex::Real utau = 0.5;
+    // Smooth wall (y+ = 3, 9), transitional (z0+ = 1) and fully rough
+    // (z0+ = 50) walls
+    const amrex::Real cases[3][3] = {
+        {6.0e-5, 1.8e-4, 0.0}, {6.0e-5, 1.8e-4, 2.0e-5}, {1.0e-2, 3.0e-2, 1.0e-3}};
+    for (const auto& c : cases) {
+        const amrex::Real d_f = c[0];
+        const amrex::Real d_2 = c[1];
+        const amrex::Real z0 = c[2];
+        const amrex::Real u2 =
+            ib::rough_wall_uplus(d_2 * utau / nu, z0 * utau / nu, kappa);
+        const amrex::Real uf =
+            ib::rough_wall_uplus(d_f * utau / nu, z0 * utau / nu, kappa);
+        EXPECT_NEAR(
+            ib::rough_wall_ratio(d_f, d_2, utau * u2, nu, z0, kappa), uf / u2,
+            1.0e-8);
+    }
+    // Fully rough limit is close to the log-law ratio
+    EXPECT_NEAR(
+        ib::rough_wall_ratio(1.0e-2, 3.0e-2, 10.0, nu, 1.0e-3, kappa),
+        std::log(10.0) / std::log(30.0), 1.0e-2);
+    // At rest: laminar ratio; F2 inside the roughness layer: zero target
+    EXPECT_NEAR(
+        ib::rough_wall_ratio(1.0, 3.0, 0.0, nu, 0.0, kappa), 1.0 / 3.0, tol);
+    EXPECT_NEAR(
+        ib::rough_wall_ratio(1.0e-3, 2.0e-3, 1.0, nu, 1.0e-2, kappa), 0.0,
+        tol);
+}
+
+TEST_F(KoponenIBTest, flat_wall_rough_wall_law)
+{
+    namespace ib = kynema_sgf::ib;
+    const amrex::Real kappa = 0.41;
+    const amrex::Real nu = 1.0e-5;
+    const amrex::Real z0 = 1.0e-3;
+    const amrex::GpuArray<amrex::Real, AMREX_SPACEDIM> dx = {
+        AMREX_D_DECL(0.01, 0.01, 0.01)};
+    amrex::FArrayBox phi(test_box, 1, amrex::The_Pinned_Arena());
+    amrex::FArrayBox vel(test_box, 3, amrex::The_Pinned_Arena());
+    fill_host(phi, [](int, int, int k, int) { return 0.01 * (k + 0.5); });
+    fill_host(vel, [](int, int, int, int n) { return 1.0 + n; });
+
+    auto st = ib::koponen_stencil(
+        phi.const_array(), 1, 1, 0, dx, false, 0.0);
+    ib::apply_rough_wall_law(st, vel.const_array(), 1, 1, 0, dx, nu, z0, kappa);
+    ASSERT_EQ(st.ndir, 1);
+    EXPECT_NEAR(st.dist[0], 0.005, tol);
+    // Tangential speed at F2 is |(1, 2)|; the normal component stays linear
+    const amrex::Real ratio =
+        ib::rough_wall_ratio(0.005, 0.015, std::sqrt(5.0), nu, z0, kappa);
+    EXPECT_NEAR(st.ct1[0], ratio, tol);
+    EXPECT_NEAR(st.c1[0], 1.0 / 3.0, tol);
+    EXPECT_NEAR(
+        ib::koponen_target(st, vel.const_array(), 1, 1, 0, 0), ratio, tol);
+    EXPECT_NEAR(
+        ib::koponen_target(st, vel.const_array(), 1, 1, 0, 2), 1.0, tol);
+}
+
 TEST_F(KoponenIBTest, thin_gap_is_zero)
 {
     // Single fluid layer at k = 0 between solid cells
