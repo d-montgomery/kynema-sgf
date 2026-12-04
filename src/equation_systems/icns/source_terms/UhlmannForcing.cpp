@@ -46,6 +46,34 @@ struct PhiAccessor
     }
 };
 
+// Grid spacing along the local normal; nrm is the unit normal grad(phi) /
+// |grad(phi)|, or zero where the gradient vanishes
+amrex::Real normal_spacing(
+    const PhiAccessor& pa,
+    const amrex::IntVect& iv,
+    const amrex::GpuArray<amrex::Real, AMREX_SPACEDIM>& dx,
+    amrex::Real* nrm)
+{
+    amrex::Real hmax = 0.0_rt;
+    amrex::Real g[AMREX_SPACEDIM];
+    for (int e = 0; e < AMREX_SPACEDIM; ++e) {
+        hmax = amrex::max(hmax, dx[e]);
+        g[e] = pa.gradient(iv, e, dx[e]);
+        nrm[e] = 0.0_rt;
+    }
+    const amrex::Real gmag =
+        std::sqrt(AMREX_D_TERM(g[0] * g[0], +g[1] * g[1], +g[2] * g[2]));
+    if (gmag <= constants::EPS) {
+        return hmax;
+    }
+    amrex::Real hn = 0.0_rt;
+    for (int e = 0; e < AMREX_SPACEDIM; ++e) {
+        nrm[e] = g[e] / gmag;
+        hn += std::abs(nrm[e]) * dx[e];
+    }
+    return hn;
+}
+
 } // namespace
 
 void find_markers(
@@ -132,27 +160,45 @@ void interior_mask(
     const amrex::Array4<int>& mask)
 {
     const PhiAccessor pa{phi, domain, is_periodic};
-    amrex::Real hmax = 0.0_rt;
-    for (int e = 0; e < AMREX_SPACEDIM; ++e) {
-        hmax = amrex::max(hmax, dx[e]);
-    }
-
     for (amrex::BoxIterator bit(bx); bit.ok(); ++bit) {
         const amrex::IntVect iv = bit();
-        amrex::Real g[AMREX_SPACEDIM];
-        for (int e = 0; e < AMREX_SPACEDIM; ++e) {
-            g[e] = pa.gradient(iv, e, dx[e]);
-        }
-        const amrex::Real gmag =
-            std::sqrt(AMREX_D_TERM(g[0] * g[0], +g[1] * g[1], +g[2] * g[2]));
-        amrex::Real hn = hmax;
-        if (gmag > constants::EPS) {
-            hn = 0.0_rt;
-            for (int e = 0; e < AMREX_SPACEDIM; ++e) {
-                hn += std::abs(g[e]) * dx[e] / gmag;
-            }
-        }
+        amrex::Real nrm[AMREX_SPACEDIM];
+        const amrex::Real hn = normal_spacing(pa, iv, dx, nrm);
         mask(iv) = static_cast<int>(phi(iv) < -band * hn);
+    }
+}
+
+void find_reflections(
+    const amrex::Box& bx,
+    const amrex::Box& domain,
+    const amrex::GpuArray<int, AMREX_SPACEDIM>& is_periodic,
+    const amrex::GpuArray<amrex::Real, AMREX_SPACEDIM>& prob_lo,
+    const amrex::GpuArray<amrex::Real, AMREX_SPACEDIM>& dx,
+    const amrex::Array4<const amrex::Real>& phi,
+    const amrex::Real band,
+    amrex::Vector<Reflection>& reflections)
+{
+    const PhiAccessor pa{phi, domain, is_periodic};
+    for (amrex::BoxIterator bit(bx); bit.ok(); ++bit) {
+        const amrex::IntVect iv = bit();
+        const amrex::Real p = phi(iv);
+        if (p >= 0.0_rt) {
+            continue;
+        }
+        amrex::Real nrm[AMREX_SPACEDIM];
+        const amrex::Real hn = normal_spacing(pa, iv, dx, nrm);
+        const amrex::Real nmag = std::sqrt(AMREX_D_TERM(
+            nrm[0] * nrm[0], +nrm[1] * nrm[1], +nrm[2] * nrm[2]));
+        if ((p < -band * hn) || (nmag < 0.5_rt)) {
+            continue;
+        }
+        Reflection rf{};
+        for (int e = 0; e < AMREX_SPACEDIM; ++e) {
+            rf.iv[e] = iv[e];
+            rf.pos[e] =
+                prob_lo[e] + ((iv[e] + 0.5_rt) * dx[e]) - (2.0_rt * p * nrm[e]);
+        }
+        reflections.push_back(rf);
     }
 }
 
@@ -187,6 +233,19 @@ UhlmannForcing::UhlmannForcing(const CFDSim& sim)
     }
     pp.query("uhlmann_accumulate_force", m_accumulate);
     pp.query("uhlmann_interior_band", m_band);
+    std::string ext = "none";
+    pp.query("uhlmann_solid_extension", ext);
+    ext = amrex::toLower(ext);
+    if (ext == "none") {
+        m_extension = SolidExtension::None;
+    } else if (ext == "odd_reflection") {
+        m_extension = SolidExtension::OddReflection;
+    } else {
+        amrex::Abort(
+            "DragForcing.uhlmann_solid_extension must be none or "
+            "odd_reflection, not " +
+            ext);
+    }
 
     // Uhlmann forcing needs every other momentum source in src_term first
     amrex::ParmParse pp_icns("ICNS");
@@ -308,8 +367,13 @@ void UhlmannForcing::ensure_geometry(const amrex::MultiFab& src_term)
     m_force_step = -1;
     m_markers.clear();
     m_markers.resize(phi.local_size());
+    m_reflections.clear();
+    m_reflections.resize(phi.local_size());
+    const bool reflect = (m_extension == SolidExtension::OddReflection);
+    int reflect_ng[AMREX_SPACEDIM] = {0};
 
     long nmarkers = 0;
+    long nreflect = 0;
     for (amrex::MFIter mfi(phi); mfi.isValid(); ++mfi) {
         const amrex::Box& bx = mfi.validbox();
         const auto& dfab = phi[mfi];
@@ -335,11 +399,43 @@ void UhlmannForcing::ensure_geometry(const amrex::MultiFab& src_term)
             amrex::Gpu::hostToDevice, hmarkers.begin(), hmarkers.end(),
             dmarkers.begin());
         nmarkers += static_cast<long>(hmarkers.size());
+
+        if (reflect) {
+            amrex::Vector<Reflection> hrefl;
+            find_reflections(
+                bx, domain, is_periodic, prob_lo, dx, hphi.const_array(),
+                m_band, hrefl);
+            // Trilinear interpolation at the mirror point needs the cell
+            // below and above it
+            for (const auto& rf : hrefl) {
+                for (int e = 0; e < AMREX_SPACEDIM; ++e) {
+                    const amrex::Real xc =
+                        prob_lo[e] + ((rf.iv[e] + 0.5_rt) * dx[e]);
+                    const int off = static_cast<int>(
+                        std::ceil(std::abs(rf.pos[e] - xc) / dx[e]));
+                    reflect_ng[e] = amrex::max(reflect_ng[e], off + 1);
+                }
+            }
+            auto& drefl = m_reflections[mfi.LocalIndex()];
+            drefl.resize(hrefl.size());
+            amrex::Gpu::copy(
+                amrex::Gpu::hostToDevice, hrefl.begin(), hrefl.end(),
+                drefl.begin());
+            nreflect += static_cast<long>(hrefl.size());
+        }
     }
     amrex::Gpu::streamSynchronize();
     amrex::ParallelDescriptor::ReduceLongSum(nmarkers);
     amrex::Print() << "DragForcing (uhlmann): " << nmarkers
                    << " Lagrangian markers" << std::endl;
+    if (reflect) {
+        amrex::ParallelDescriptor::ReduceIntMax(reflect_ng, AMREX_SPACEDIM);
+        amrex::ParallelDescriptor::ReduceLongSum(nreflect);
+        amrex::Print() << "DragForcing (uhlmann): " << nreflect
+                       << " odd-reflection solid cells" << std::endl;
+    }
+    m_reflect_ng = amrex::IntVect(AMREX_D_DECL(
+        reflect_ng[0], reflect_ng[1], reflect_ng[2]));
     m_built = true;
 }
 
@@ -402,7 +498,8 @@ void UhlmannForcing::compute_force(amrex::MultiFab& src_term)
     const amrex::Real acc = m_accumulate ? 1.0_rt : 0.0_rt;
 
     constexpr int ng = 3;
-    amrex::MultiFab ut(m_ba, m_dm, AMREX_SPACEDIM, ng);
+    amrex::MultiFab ut(
+        m_ba, m_dm, AMREX_SPACEDIM, amrex::max(amrex::IntVect(ng), m_reflect_ng));
     amrex::MultiFab fsp(m_ba, m_dm, AMREX_SPACEDIM, ng);
     amrex::MultiFab ftot(m_ba, m_dm, AMREX_SPACEDIM, 0);
     ut.setVal(0.0_rt);
@@ -432,7 +529,102 @@ void UhlmannForcing::compute_force(amrex::MultiFab& src_term)
 
     const amrex::Real hvol_inv =
         1.0_rt / (AMREX_D_TERM(dx[0], *dx[1], *dx[2]));
+
+    // Add the force increment in fsp to the total and update the
+    // preliminary velocity
+    auto apply_increment = [&]() {
+        amrex::ParallelFor(
+            ut, amrex::IntVect(0), AMREX_SPACEDIM,
+            [=] AMREX_GPU_DEVICE(int nbx, int i, int j, int k, int n) {
+                const amrex::Real msk =
+                    has_mask ? static_cast<amrex::Real>(mask_arrs[nbx](i, j, k))
+                             : 1.0_rt;
+                const amrex::Real df = fsp_arrs[nbx](i, j, k, n);
+                ftot_arrs[nbx](i, j, k, n) += df;
+                ut_arrs[nbx](i, j, k, n) += msk * dt * rho_h_arrs[nbx](i, j, k) *
+                                            df / rho_n_arrs[nbx](i, j, k);
+            });
+        amrex::Gpu::streamSynchronize();
+    };
+
+    const bool reflect = (m_extension == SolidExtension::OddReflection);
+    const amrex::Box& domain = geom.Domain();
+    amrex::GpuArray<int, AMREX_SPACEDIM> dlo;
+    amrex::GpuArray<int, AMREX_SPACEDIM> dhi;
+    amrex::GpuArray<int, AMREX_SPACEDIM> is_periodic;
+    for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+        dlo[d] = domain.smallEnd(d);
+        dhi[d] = domain.bigEnd(d);
+        is_periodic[d] = geom.isPeriodic(d) ? 1 : 0;
+    }
+
     for (int iter = 0; iter < m_iterations; ++iter) {
+        if (reflect) {
+            // Direct forcing of the solid shell to the odd reflection of the
+            // preliminary velocity at the mirror points
+            ut.FillBoundary(geom.periodicity());
+            fsp.setVal(0.0_rt);
+            for (amrex::MFIter mfi(ut); mfi.isValid(); ++mfi) {
+                const auto& refl = m_reflections[mfi.LocalIndex()];
+                const int nr = static_cast<int>(refl.size());
+                if (nr == 0) {
+                    continue;
+                }
+                const Reflection* rptr = refl.data();
+                const int nbx = mfi.LocalIndex();
+                const auto& u = ut.const_array(mfi);
+                const auto& f = fsp.array(mfi);
+                amrex::ParallelFor(nr, [=] AMREX_GPU_DEVICE(int r) {
+                    const Reflection& rf = rptr[r];
+                    const int i = rf.iv[0];
+                    const int j = rf.iv[1];
+                    const int k = rf.iv[2];
+                    if (has_mask && mask_arrs[nbx](i, j, k) == 0) {
+                        return;
+                    }
+                    int i0[AMREX_SPACEDIM];
+                    amrex::Real fr[AMREX_SPACEDIM];
+                    for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+                        const amrex::Real s =
+                            ((rf.pos[d] - prob_lo[d]) / dx[d]) - 0.5_rt;
+                        const amrex::Real fl = std::floor(s);
+                        i0[d] = static_cast<int>(fl);
+                        fr[d] = s - fl;
+                    }
+                    amrex::Real um[AMREX_SPACEDIM] = {0.0_rt};
+                    for (int c = 0; c < 2; ++c) {
+                        for (int b = 0; b < 2; ++b) {
+                            for (int a = 0; a < 2; ++a) {
+                                const int off[AMREX_SPACEDIM] = {a, b, c};
+                                int idx[AMREX_SPACEDIM];
+                                amrex::Real wt = 1.0_rt;
+                                for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+                                    idx[d] = i0[d] + off[d];
+                                    if (is_periodic[d] == 0) {
+                                        idx[d] = amrex::max(
+                                            dlo[d], amrex::min(dhi[d], idx[d]));
+                                    }
+                                    wt *= (off[d] == 1) ? fr[d]
+                                                        : (1.0_rt - fr[d]);
+                                }
+                                for (int n = 0; n < AMREX_SPACEDIM; ++n) {
+                                    um[n] +=
+                                        wt * u(idx[0], idx[1], idx[2], n);
+                                }
+                            }
+                        }
+                    }
+                    const amrex::Real scale = rho_n_arrs[nbx](i, j, k) /
+                                              (dt * rho_h_arrs[nbx](i, j, k));
+                    for (int n = 0; n < AMREX_SPACEDIM; ++n) {
+                        f(i, j, k, n) = (-um[n] - u(i, j, k, n)) * scale;
+                    }
+                });
+            }
+            amrex::Gpu::streamSynchronize();
+            apply_increment();
+        }
+
         ut.FillBoundary(geom.periodicity());
         fsp.setVal(0.0_rt);
 
@@ -496,20 +688,7 @@ void UhlmannForcing::compute_force(amrex::MultiFab& src_term)
         }
         amrex::Gpu::streamSynchronize();
         fsp.SumBoundary(geom.periodicity());
-
-        // Accumulate the force and update the preliminary velocity
-        amrex::ParallelFor(
-            ut, amrex::IntVect(0), AMREX_SPACEDIM,
-            [=] AMREX_GPU_DEVICE(int nbx, int i, int j, int k, int n) {
-                const amrex::Real msk =
-                    has_mask ? static_cast<amrex::Real>(mask_arrs[nbx](i, j, k))
-                             : 1.0_rt;
-                const amrex::Real df = fsp_arrs[nbx](i, j, k, n);
-                ftot_arrs[nbx](i, j, k, n) += df;
-                ut_arrs[nbx](i, j, k, n) += msk * dt * rho_h_arrs[nbx](i, j, k) *
-                                            df / rho_n_arrs[nbx](i, j, k);
-            });
-        amrex::Gpu::streamSynchronize();
+        apply_increment();
     }
 
     amrex::MultiFab::Copy(m_force, ftot, 0, 0, AMREX_SPACEDIM, 0);
