@@ -32,6 +32,13 @@ namespace kynema_sgf::pde::icns::uhlmann {
 
 enum class KernelType : int { Roma3 = 0, Peskin4 = 1 };
 
+/* Velocity imposed in the solid shell next to the surface:
+ * None leaves the shell to the marker forcing, OddReflection drives each
+ * shell cell to the negative of the velocity at its mirror point so the
+ * extended field is smooth across a no-slip wall.
+ */
+enum class SolidExtension : int { None = 0, OddReflection = 1 };
+
 /* Roma et al. (1999) 3-point kernel, r = (x - X) / h */
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE amrex::Real roma3(amrex::Real r)
 {
@@ -117,6 +124,27 @@ void find_markers(
     const amrex::Array4<const amrex::Real>& phi,
     amrex::Vector<Marker>& markers);
 
+/* Solid shell cell and the mirror point of its center across the surface */
+struct Reflection
+{
+    int iv[AMREX_SPACEDIM];
+    amrex::Real pos[AMREX_SPACEDIM];
+};
+
+/* Find solid cells of bx within band * h_n of the surface (the cells not in
+ * interior_mask) and their mirror points x - 2 phi grad(phi) / |grad(phi)|.
+ * phi must be valid on bx grown by one cell.
+ */
+void find_reflections(
+    const amrex::Box& bx,
+    const amrex::Box& domain,
+    const amrex::GpuArray<int, AMREX_SPACEDIM>& is_periodic,
+    const amrex::GpuArray<amrex::Real, AMREX_SPACEDIM>& prob_lo,
+    const amrex::GpuArray<amrex::Real, AMREX_SPACEDIM>& dx,
+    const amrex::Array4<const amrex::Real>& phi,
+    amrex::Real band,
+    amrex::Vector<Reflection>& reflections);
+
 /* Mark solid cells deeper than band * h_n below the surface (1 = deep solid),
  * where h_n is the grid spacing along the local normal.
  */
@@ -160,6 +188,7 @@ private:
     int m_iterations{1};
     bool m_accumulate{true};
     amrex::Real m_band{2.0_rt};
+    SolidExtension m_extension{SolidExtension::None};
 
     bool m_built{false};
     bool m_checked{false};
@@ -170,6 +199,9 @@ private:
     amrex::MultiFab m_force_prev;
     int m_force_step{-1};
     amrex::Vector<amrex::Gpu::DeviceVector<Marker>> m_markers;
+    amrex::Vector<amrex::Gpu::DeviceVector<Reflection>> m_reflections;
+    // Ghost cells of the preliminary velocity needed by the mirror points
+    amrex::IntVect m_reflect_ng{0};
 };
 
 } // namespace kynema_sgf::pde::icns::uhlmann

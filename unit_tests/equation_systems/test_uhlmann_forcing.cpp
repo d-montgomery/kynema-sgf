@@ -134,4 +134,61 @@ TEST(UhlmannForcing, markers_slanted_wall)
     EXPECT_NEAR(vol / nm, std::sqrt(2.0_rt), 1.0e-10_rt);
 }
 
+TEST(UhlmannForcing, reflections_slanted_wall)
+{
+    // 45 degree wall in x-z, fluid where phi > 0
+    const int ncell = 16;
+    const amrex::GpuArray<amrex::Real, AMREX_SPACEDIM> dx = {
+        1.0_rt, 1.0_rt, 1.0_rt};
+    const amrex::GpuArray<amrex::Real, AMREX_SPACEDIM> prob_lo = {
+        0.0_rt, 0.0_rt, 0.0_rt};
+    const amrex::GpuArray<int, AMREX_SPACEDIM> is_periodic = {0, 1, 0};
+    const amrex::Real s = 1.0_rt / std::sqrt(2.0_rt);
+    const amrex::Real nrm[AMREX_SPACEDIM] = {-s, 0.0_rt, s};
+    const amrex::Real c = 0.3_rt;
+    const amrex::Real band = 2.0_rt;
+    auto plane = [&](amrex::Real x, amrex::Real y, amrex::Real z) {
+        return (nrm[0] * x) + (nrm[1] * y) + (nrm[2] * z) - c;
+    };
+
+    const amrex::Box domain(amrex::IntVect(0), amrex::IntVect(ncell - 1));
+    amrex::FArrayBox phi(amrex::grow(domain, 1), 1, amrex::The_Cpu_Arena());
+    const auto& pa = phi.array();
+    amrex::LoopOnCpu(phi.box(), [&](int i, int j, int k) {
+        pa(i, j, k) = plane((i + 0.5_rt), (j + 0.5_rt), (k + 0.5_rt));
+    });
+    amrex::Vector<uh::Reflection> refl;
+    uh::find_reflections(
+        domain, domain, is_periodic, prob_lo, dx, phi.const_array(), band,
+        refl);
+
+    // Normal spacing of a 45 degree wall on a unit grid is sqrt(2)
+    const amrex::Real depth = band * std::sqrt(2.0_rt);
+    int expected = 0;
+    amrex::LoopOnCpu(domain, [&](int i, int j, int k) {
+        const amrex::Real p = pa(i, j, k);
+        if (p < 0.0_rt && p >= -depth) {
+            ++expected;
+        }
+    });
+    ASSERT_GT(expected, 0);
+    EXPECT_EQ(static_cast<int>(refl.size()), expected);
+
+    for (const auto& rf : refl) {
+        const amrex::Real xs = rf.iv[0] + 0.5_rt;
+        const amrex::Real ys = rf.iv[1] + 0.5_rt;
+        const amrex::Real zs = rf.iv[2] + 0.5_rt;
+        const amrex::Real ps = plane(xs, ys, zs);
+        EXPECT_LT(ps, 0.0_rt);
+        // Mirror point is on the fluid side at the same distance, and the
+        // midpoint lies on the wall
+        EXPECT_NEAR(plane(rf.pos[0], rf.pos[1], rf.pos[2]), -ps, 1.0e-12_rt);
+        EXPECT_NEAR(
+            plane(
+                0.5_rt * (xs + rf.pos[0]), 0.5_rt * (ys + rf.pos[1]),
+                0.5_rt * (zs + rf.pos[2])),
+            0.0_rt, 1.0e-12_rt);
+    }
+}
+
 } // namespace kynema_sgf_tests
