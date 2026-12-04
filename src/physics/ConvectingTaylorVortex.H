@@ -126,6 +126,8 @@ private:
 
     void output_error();
 
+    amrex::Real compute_max_error();
+
     // initial density value
     amrex::Real m_rho{1.0_rt};
 
@@ -135,6 +137,10 @@ private:
     // mean y-velocity value
     amrex::Real m_v0{1.0_rt};
 
+    // the exact solution is evaluated at (x + m_x_offset, y + m_y_offset)
+    amrex::Real m_x_offset{0.0_rt};
+    amrex::Real m_y_offset{0.0_rt};
+
     // damping
     amrex::Real m_omega;
 
@@ -143,6 +149,11 @@ private:
 
     // error log file
     std::string m_output_fname{"ctv.log"};
+
+    // centre and radius of the circle for the maximum error (radius <= 0 means
+    // the whole domain)
+    amrex::Vector<amrex::Real> m_err_center{0.0_rt, 0.0_rt};
+    amrex::Real m_err_radius{-1.0_rt};
 
     bool m_activate_pressure{false};
     bool m_mesh_mapping{false};

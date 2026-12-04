@@ -2,6 +2,7 @@
 #define UHLMANNFORCING_H
 
 #include <cmath>
+#include <numbers>
 #include <string>
 
 #include "src/core/FieldDescTypes.H"
@@ -31,6 +32,10 @@ class CFDSim;
 namespace kynema_sgf::pde::icns::uhlmann {
 
 enum class KernelType : int { Roma3 = 0, Peskin4 = 1 };
+
+/* Desired velocity U^d on the markers: zero for a stationary wall, or the
+ * ConvectingTaylorVortex solution */
+enum class WallVelocity : int { Zero = 0, ConvectingTaylorVortex = 1 };
 
 /* Roma et al. (1999) 3-point kernel, r = (x - X) / h */
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE amrex::Real roma3(amrex::Real r)
@@ -74,6 +79,27 @@ kernel(const KernelType ktype, const amrex::Real r)
 
 /* Number of cells per direction in the kernel stencil */
 static constexpr int stencil_width = 4;
+
+/* Horizontal velocity of the ConvectingTaylorVortex solution at (x, y, t),
+ * matching ConvectingTaylorVortex::UExact and VExact (w = 0).
+ */
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE amrex::GpuArray<amrex::Real, 2>
+ctv_velocity(
+    const amrex::Real u0,
+    const amrex::Real v0,
+    const amrex::Real omega,
+    const amrex::Real x,
+    const amrex::Real y,
+    const amrex::Real t)
+{
+    const amrex::Real pi = std::numbers::pi_v<amrex::Real>;
+    const amrex::Real xs = x - (u0 * t);
+    const amrex::Real ys = y - (v0 * t);
+    const amrex::Real decay = std::exp(-2.0_rt * omega * t);
+    return amrex::GpuArray<amrex::Real, 2>{
+        {u0 - (std::cos(pi * xs) * std::sin(pi * ys) * decay),
+         v0 + (std::sin(pi * xs) * std::cos(pi * ys) * decay)}};
+}
 
 /* Fill the 1-D kernel weights and the first cell index of the stencil for a
  * marker at coordinate xm in one direction.
@@ -160,6 +186,12 @@ private:
     int m_iterations{1};
     bool m_accumulate{true};
     amrex::Real m_band{2.0_rt};
+    WallVelocity m_wall{WallVelocity::Zero};
+    amrex::Real m_ctv_u0{0.0_rt};
+    amrex::Real m_ctv_v0{0.0_rt};
+    amrex::Real m_ctv_omega{0.0_rt};
+    amrex::Real m_ctv_x_offset{0.0_rt};
+    amrex::Real m_ctv_y_offset{0.0_rt};
 
     bool m_built{false};
     bool m_checked{false};

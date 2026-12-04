@@ -188,6 +188,30 @@ UhlmannForcing::UhlmannForcing(const CFDSim& sim)
     pp.query("uhlmann_accumulate_force", m_accumulate);
     pp.query("uhlmann_interior_band", m_band);
 
+    std::string wall = "zero";
+    pp.query("uhlmann_wall_velocity", wall);
+    wall = amrex::toLower(wall);
+    if (wall == "zero") {
+        m_wall = WallVelocity::Zero;
+    } else if (wall == "convecting_taylor_vortex") {
+        m_wall = WallVelocity::ConvectingTaylorVortex;
+        amrex::ParmParse pp_ctv("CTV");
+        pp_ctv.query("u0", m_ctv_u0);
+        pp_ctv.query("v0", m_ctv_v0);
+        pp_ctv.query("x_offset", m_ctv_x_offset);
+        pp_ctv.query("y_offset", m_ctv_y_offset);
+        amrex::Real nu = 0.0_rt;
+        amrex::ParmParse pp_transport("transport");
+        pp_transport.get("viscosity", nu);
+        m_ctv_omega = std::numbers::pi_v<amrex::Real> *
+                      std::numbers::pi_v<amrex::Real> * nu;
+    } else {
+        amrex::Abort(
+            "DragForcing.uhlmann_wall_velocity must be zero or "
+            "convecting_taylor_vortex, not " +
+            wall);
+    }
+
     // Uhlmann forcing needs every other momentum source in src_term first
     amrex::ParmParse pp_icns("ICNS");
     amrex::Vector<std::string> srcs;
@@ -220,6 +244,12 @@ void UhlmannForcing::check_inputs() const
     if (m_sim.mesh().finestLevel() > 0) {
         amrex::Abort(
             "DragForcing.ib_method = uhlmann supports a single level only");
+    }
+    if (m_wall == WallVelocity::ConvectingTaylorVortex &&
+        !phy_mgr.contains("ConvectingTaylorVortex")) {
+        amrex::Abort(
+            "DragForcing.uhlmann_wall_velocity = convecting_taylor_vortex "
+            "requires physics ConvectingTaylorVortex");
     }
 }
 
@@ -373,6 +403,13 @@ void UhlmannForcing::compute_force(amrex::MultiFab& src_term)
     const auto& prob_lo = geom.ProbLoArray();
     const amrex::Real dt = m_time.delta_t();
     const auto ktype = m_kernel;
+    const auto wall = m_wall;
+    const amrex::Real t_new = m_time.new_time();
+    const amrex::Real ctv_u0 = m_ctv_u0;
+    const amrex::Real ctv_v0 = m_ctv_v0;
+    const amrex::Real ctv_omega = m_ctv_omega;
+    const amrex::Real ctv_x_off = m_ctv_x_offset;
+    const amrex::Real ctv_y_off = m_ctv_y_offset;
 
     // The force from the previous time step is the starting point when
     // accumulating. Repeated NPH calls within a step start from the same one.
@@ -471,11 +508,22 @@ void UhlmannForcing::compute_force(amrex::MultiFab& src_term)
                     }
                 }
 
-                // Direct force for a stationary wall (Eq. 9b) and spread
-                // (Eq. 9c) with the marker volume
+                // Desired marker velocity: zero for a stationary wall, or the
+                // exact ConvectingTaylorVortex solution at the new time
+                amrex::Real ud[AMREX_SPACEDIM] = {0.0_rt};
+                if (wall == WallVelocity::ConvectingTaylorVortex) {
+                    const auto uex = ctv_velocity(
+                        ctv_u0, ctv_v0, ctv_omega, mk.pos[0] + ctv_x_off,
+                        mk.pos[1] + ctv_y_off, t_new);
+                    ud[0] = uex[0];
+                    ud[1] = uex[1];
+                }
+
+                // Direct force (Eq. 9b) and spread (Eq. 9c) with the marker
+                // volume
                 amrex::Real fm[AMREX_SPACEDIM];
                 for (int n = 0; n < AMREX_SPACEDIM; ++n) {
-                    fm[n] = -um[n] / dt * mk.dv * hvol_inv;
+                    fm[n] = (ud[n] - um[n]) / dt * mk.dv * hvol_inv;
                 }
                 for (int c = 0; c < stencil_width; ++c) {
                     for (int b = 0; b < stencil_width; ++b) {

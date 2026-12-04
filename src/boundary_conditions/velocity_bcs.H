@@ -9,6 +9,7 @@
 #include "src/physics/udfs/PowerLawProfile.H"
 #include "src/physics/udfs/BurggrafLid.H"
 #include "src/physics/udfs/Rankine.H"
+#include "src/physics/udfs/CTVInflow.H"
 #include "src/physics/udfs/CustomVelocity.H"
 #include "src/physics/udfs/TwoLayer.H"
 
@@ -35,6 +36,10 @@ void register_inflow_vel_dirichlet(
             mesh, time, InflowOp(field));
     } else if (inflow_udf == "Rankine") {
         using InflowOp = BCOpCreator<udf::Rankine, WallOp>;
+        field.register_fill_patch_op<FieldFillPatchOps<InflowOp>>(
+            mesh, time, InflowOp(field));
+    } else if (inflow_udf == "ConvectingTaylorVortex") {
+        using InflowOp = BCOpCreator<udf::CTVInflow, WallOp>;
         field.register_fill_patch_op<FieldFillPatchOps<InflowOp>>(
             mesh, time, InflowOp(field));
     } else if (inflow_udf == "CustomVelocity") {

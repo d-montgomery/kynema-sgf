@@ -244,6 +244,7 @@ ChannelBuilder::ChannelBuilder(CFDSim& sim)
     amrex::Vector<amrex::Array<amrex::Real, 3>> h_segment_start;
     amrex::Vector<amrex::Array<amrex::Real, 3>> h_segment_end;
     amrex::Vector<amrex::Real> h_flow_speed;
+    amrex::Vector<int> h_solid_interior;
 
     for (const auto& lbl : labels) {
         const std::string key = identifier() + "." + lbl;
@@ -307,6 +308,24 @@ ChannelBuilder::ChannelBuilder(CFDSim& sim)
         pp1.getarr("segment_start_point", seg_start);
         pp1.getarr("segment_end_point", seg_end);
 
+        // Solid ellipse: blank the inside instead of the outside. The segment
+        // planes must enclose the domain, since cells outside them are blanked.
+        bool solid_interior = false;
+        pp1.query("solid_interior", solid_interior);
+        if (solid_interior) {
+            if (h_type.back() != ChannelSegmentType::Ellipse) {
+                amrex::Abort(
+                    key + ".solid_interior is only supported for Ellipse "
+                          "segments.");
+            }
+            if (m_initialize_velocity || m_is_multiphase) {
+                amrex::Abort(
+                    key + ".solid_interior requires initialize_velocity = "
+                          "false and a single-phase run.");
+            }
+        }
+        h_solid_interior.emplace_back(solid_interior ? 1 : 0);
+
         h_dim0_s.emplace_back(dim0_s);
         h_dim1_s.emplace_back(dim1_s);
         h_dim2_s.emplace_back(dim2_s);
@@ -354,7 +373,11 @@ ChannelBuilder::ChannelBuilder(CFDSim& sim)
     m_segment_end.resize(nseg);
     m_velocity_profile.resize(nseg);
     m_flow_speed.resize(nseg);
+    m_solid_interior.resize(nseg);
 
+    amrex::Gpu::copy(
+        amrex::Gpu::hostToDevice, h_solid_interior.begin(),
+        h_solid_interior.end(), m_solid_interior.begin());
     amrex::Gpu::copy(
         amrex::Gpu::hostToDevice, h_type.begin(), h_type.end(), m_type.begin());
     amrex::Gpu::copy(
@@ -425,6 +448,7 @@ void ChannelBuilder::initialize_fields(int level, const amrex::Geometry& geom)
     const ChannelVelocityProfile* velocity_profile_ptr =
         m_velocity_profile.data();
     const amrex::Real* flow_speed_ptr = m_flow_speed.data();
+    const int* solid_ptr = m_solid_interior.data();
     const bool initialize_terrain = m_initialize_terrain;
     const bool initialize_velocity = m_initialize_velocity;
     const bool multiphase = m_is_multiphase;
@@ -472,6 +496,7 @@ void ChannelBuilder::initialize_fields(int level, const amrex::Geometry& geom)
                 const auto& dim2_e = dim2_e_ptr[seg];
                 const auto& velocity_profile = velocity_profile_ptr[seg];
                 const auto& flow_speed = flow_speed_ptr[seg];
+                const bool solid = solid_ptr[seg] != 0;
 
                 // Check if point is within bounding planes of segment start and
                 // end
@@ -503,8 +528,11 @@ void ChannelBuilder::initialize_fields(int level, const amrex::Geometry& geom)
                     const amrex::Real wloc = local_flow[2];
 
                     if (seg_type == ChannelSegmentType::Ellipse) {
-                        const bool inside_channel_segment =
+                        // A solid ellipse blanks its interior instead
+                        const bool inside_ellipse =
                             ellipse(dim0, dim1, yloc, zloc);
+                        const bool inside_channel_segment =
+                            solid ? !inside_ellipse : inside_ellipse;
                         outside_channel &= !inside_channel_segment;
                         // Set velocity according to profile if within channel
                         if (inside_channel_segment) {
@@ -683,6 +711,7 @@ void ChannelBuilder::compute_signed_distance(
     const amrex::Array<amrex::Real, 3>* end_ptr = m_segment_end.data();
     const bool multiphase = m_is_multiphase;
     const amrex::Real land_level = m_land_level;
+    const int* solid_ptr = m_solid_interior.data();
 
     auto phi_arrs = phi.arrays();
     amrex::ParallelFor(
@@ -711,13 +740,16 @@ void ChannelBuilder::compute_signed_distance(
                     end[1], end[2]);
                 const amrex::Real yloc = local_coords[1];
                 const amrex::Real zloc = local_coords[2];
-                const amrex::Real dseg =
+                const amrex::Real dseg_inside =
                     (type_ptr[seg] == ChannelSegmentType::Ellipse)
                         ? ellipse_signed_distance(
                               local_dims[0], local_dims[1], yloc, zloc)
                         : trapezoid_signed_distance(
                               local_dims[0], local_dims[1], local_dims[2],
                               yloc, zloc);
+                // Solid ellipse: fluid is outside, so flip the sign
+                const amrex::Real dseg =
+                    (solid_ptr[seg] != 0) ? -dseg_inside : dseg_inside;
                 dist = amrex::max(dist, dseg);
             }
             if (multiphase) {

@@ -105,8 +105,13 @@ ConvectingTaylorVortex::ConvectingTaylorVortex(const CFDSim& sim)
         pp.query("density", m_rho);
         pp.query("u0", m_u0);
         pp.query("v0", m_v0);
+        pp.query("x_offset", m_x_offset);
+        pp.query("y_offset", m_y_offset);
         pp.query("activate_pressure", m_activate_pressure);
         pp.query("error_log_file", m_output_fname);
+        pp.query("error_circle_radius", m_err_radius);
+        pp.queryarr("error_circle_center", m_err_center);
+        AMREX_ALWAYS_ASSERT(m_err_center.size() == 2);
     }
     {
         amrex::Real nu;
@@ -121,7 +126,8 @@ ConvectingTaylorVortex::ConvectingTaylorVortex(const CFDSim& sim)
         f << std::setw(m_w) << "time" << std::setw(m_w) << "L2_u"
           << std::setw(m_w) << "L2_v" << std::setw(m_w) << "L2_w"
           << std::setw(m_w) << "L2_gpx" << std::setw(m_w) << "L2_gpy"
-          << std::setw(m_w) << "L2_gpz" << '\n';
+          << std::setw(m_w) << "L2_gpz" << std::setw(m_w) << "Linf_vel"
+          << '\n';
         f.close();
     }
 }
@@ -138,6 +144,8 @@ void ConvectingTaylorVortex::initialize_fields(
     const auto u0 = m_u0;
     const auto v0 = m_v0;
     const auto omega = m_omega;
+    const amrex::Real x_off = m_x_offset;
+    const amrex::Real y_off = m_y_offset;
     const bool activate_pressure = m_activate_pressure;
     const auto mesh_mapping = m_mesh_mapping;
 
@@ -179,14 +187,16 @@ void ConvectingTaylorVortex::initialize_fields(
                                 ? (nu_cc(i, j, k, 1))
                                 : (prob_lo[1] + ((j + 0.5_rt) * dx[1]));
 
-            vel(i, j, k, 0) = u_exact(u0, v0, omega, x, y, 0.0_rt);
-            vel(i, j, k, 1) = v_exact(u0, v0, omega, x, y, 0.0_rt);
-            vel(i, j, k, 2) = w_exact(u0, v0, omega, x, y, 0.0_rt);
+            const amrex::Real xe = x + x_off;
+            const amrex::Real ye = y + y_off;
+            vel(i, j, k, 0) = u_exact(u0, v0, omega, xe, ye, 0.0_rt);
+            vel(i, j, k, 1) = v_exact(u0, v0, omega, xe, ye, 0.0_rt);
+            vel(i, j, k, 2) = w_exact(u0, v0, omega, xe, ye, 0.0_rt);
 
             if (activate_pressure) {
-                gp(i, j, k, 0) = gpx_exact(u0, v0, omega, x, y, 0.0_rt);
-                gp(i, j, k, 1) = gpy_exact(u0, v0, omega, x, y, 0.0_rt);
-                gp(i, j, k, 2) = gpz_exact(u0, v0, omega, x, y, 0.0_rt);
+                gp(i, j, k, 0) = gpx_exact(u0, v0, omega, xe, ye, 0.0_rt);
+                gp(i, j, k, 1) = gpy_exact(u0, v0, omega, xe, ye, 0.0_rt);
+                gp(i, j, k, 2) = gpz_exact(u0, v0, omega, xe, ye, 0.0_rt);
             }
         });
 
@@ -223,6 +233,8 @@ amrex::Real ConvectingTaylorVortex::compute_error(const Field& field)
     const auto omega = m_omega;
     T f_exact;
     const auto comp = f_exact.m_comp;
+    const amrex::Real x_off = m_x_offset;
+    const amrex::Real y_off = m_y_offset;
     const auto mesh_mapping = m_mesh_mapping;
 
     Field const* nu_coord_cc =
@@ -295,7 +307,8 @@ amrex::Real ConvectingTaylorVortex::compute_error(const Field& field)
                     mesh_mapping ? (fac_arr[box_no](i, j, k, 2)) : 1.0_rt;
 
                 const amrex::Real u = fld_bx(i, j, k, comp);
-                const amrex::Real u_exact = f_exact(u0, v0, omega, x, y, time);
+                const amrex::Real u_exact =
+                    f_exact(u0, v0, omega, x + x_off, y + y_off, time);
                 const amrex::Real cell_vol =
                     dx[0] * fac_x * dx[1] * fac_y * dx[2] * fac_z;
 
@@ -313,6 +326,90 @@ amrex::Real ConvectingTaylorVortex::compute_error(const Field& field)
     return std::sqrt(error / vol);
 }
 
+amrex::Real ConvectingTaylorVortex::compute_max_error()
+{
+    const amrex::Real time = m_time.new_time();
+    const auto u0 = m_u0;
+    const auto v0 = m_v0;
+    const auto omega = m_omega;
+    const bool use_circle = m_err_radius > 0.0_rt;
+    const amrex::Real x_off = m_x_offset;
+    const amrex::Real y_off = m_y_offset;
+    const amrex::Real cx = m_err_center[0];
+    const amrex::Real cy = m_err_center[1];
+    const amrex::Real r2 = m_err_radius * m_err_radius;
+    const auto mesh_mapping = m_mesh_mapping;
+    UExact u_exact;
+    VExact v_exact;
+    WExact w_exact;
+
+    Field const* nu_coord_cc =
+        mesh_mapping ? &(m_repo.get_field("non_uniform_coord_cc")) : nullptr;
+
+    amrex::Real err_max = 0.0_rt;
+    const int nlevels = m_repo.num_active_levels();
+    for (int lev = 0; lev < nlevels; ++lev) {
+        amrex::iMultiFab level_mask;
+        if (lev < nlevels - 1) {
+            level_mask = makeFineMask(
+                m_mesh.boxArray(lev), m_mesh.DistributionMap(lev),
+                m_mesh.boxArray(lev + 1), m_mesh.refRatio(lev), 1, 0);
+        } else {
+            level_mask.define(
+                m_mesh.boxArray(lev), m_mesh.DistributionMap(lev), 1, 0,
+                amrex::MFInfo());
+            level_mask.setVal(1);
+        }
+
+        const auto& dx = m_mesh.Geom(lev).CellSizeArray();
+        const auto& prob_lo = m_mesh.Geom(lev).ProbLoArray();
+
+        const auto& fld = m_velocity(lev);
+        auto const& fld_arr = fld.const_arrays();
+        auto const& mask_arr = level_mask.const_arrays();
+        amrex::MultiArray4<amrex::Real const> nu_cc =
+            mesh_mapping ? ((*nu_coord_cc)(lev).const_arrays())
+                         : amrex::MultiArray4<amrex::Real const>();
+
+        amrex::GpuTuple<amrex::Real> vals = amrex::ParReduce(
+            amrex::TypeList<amrex::ReduceOpMax>{},
+            amrex::TypeList<amrex::Real>{}, fld, amrex::IntVect(0),
+            [=] AMREX_GPU_DEVICE(int box_no, int i, int j, int k)
+                -> amrex::GpuTuple<amrex::Real> {
+                if (mask_arr[box_no](i, j, k) == 0) {
+                    return amrex::GpuTuple<amrex::Real>{0.0_rt};
+                }
+
+                const amrex::Real x =
+                    mesh_mapping ? (nu_cc[box_no](i, j, k, 0))
+                                 : (prob_lo[0] + ((i + 0.5_rt) * dx[0]));
+                const amrex::Real y =
+                    mesh_mapping ? (nu_cc[box_no](i, j, k, 1))
+                                 : (prob_lo[1] + ((j + 0.5_rt) * dx[1]));
+                if (use_circle &&
+                    ((x - cx) * (x - cx) + (y - cy) * (y - cy) > r2)) {
+                    return amrex::GpuTuple<amrex::Real>{0.0_rt};
+                }
+
+                const amrex::Real du =
+                    fld_arr[box_no](i, j, k, 0) -
+                    u_exact(u0, v0, omega, x + x_off, y + y_off, time);
+                const amrex::Real dv =
+                    fld_arr[box_no](i, j, k, 1) -
+                    v_exact(u0, v0, omega, x + x_off, y + y_off, time);
+                const amrex::Real dw =
+                    fld_arr[box_no](i, j, k, 2) -
+                    w_exact(u0, v0, omega, x + x_off, y + y_off, time);
+                return amrex::GpuTuple<amrex::Real>{
+                    std::sqrt(du * du + dv * dv + dw * dw)};
+            });
+        err_max = std::max(err_max, amrex::get<0>(vals));
+    }
+
+    amrex::ParallelDescriptor::ReduceRealMax(err_max);
+    return err_max;
+}
+
 void ConvectingTaylorVortex::output_error()
 {
     // TODO: gradp analytical solution has not been adjusted for mesh mapping
@@ -322,6 +419,7 @@ void ConvectingTaylorVortex::output_error()
     const amrex::Real gpx_err = compute_error<GpxExact>(m_gradp);
     const amrex::Real gpy_err = compute_error<GpyExact>(m_gradp);
     const amrex::Real gpz_err = compute_error<GpzExact>(m_gradp);
+    const amrex::Real linf_err = compute_max_error();
 
     if (amrex::ParallelDescriptor::IOProcessor()) {
         std::ofstream f;
@@ -329,7 +427,8 @@ void ConvectingTaylorVortex::output_error()
         f << std::setprecision(12) << std::setw(m_w) << m_time.new_time()
           << std::setw(m_w) << u_err << std::setw(m_w) << v_err
           << std::setw(m_w) << w_err << std::setw(m_w) << gpx_err
-          << std::setw(m_w) << gpy_err << std::setw(m_w) << gpz_err << '\n';
+          << std::setw(m_w) << gpy_err << std::setw(m_w) << gpz_err
+          << std::setw(m_w) << linf_err << '\n';
         f.close();
     }
 }

@@ -134,4 +134,34 @@ TEST(UhlmannForcing, markers_slanted_wall)
     EXPECT_NEAR(vol / nm, std::sqrt(2.0_rt), 1.0e-10_rt);
 }
 
+TEST(UhlmannForcing, ctv_wall_velocity)
+{
+    const amrex::Real pi = std::numbers::pi_v<amrex::Real>;
+    const amrex::Real omega = 0.3_rt;
+    const amrex::Real t = 0.4_rt;
+    const amrex::Real x = 0.17_rt;
+    const amrex::Real y = 0.61_rt;
+
+    // Initial field of the ConvectingTaylorVortex solution with u0 = v0 = 0
+    const auto u_init =
+        uh::ctv_velocity(0.0_rt, 0.0_rt, omega, x, y, 0.0_rt);
+    EXPECT_NEAR(u_init[0], -std::cos(pi * x) * std::sin(pi * y), 1.0e-14_rt);
+    EXPECT_NEAR(u_init[1], std::sin(pi * x) * std::cos(pi * y), 1.0e-14_rt);
+
+    // Without translation the field decays as exp(-2 omega t)
+    const amrex::Real decay = std::exp(-2.0_rt * omega * t);
+    const auto u_decay = uh::ctv_velocity(0.0_rt, 0.0_rt, omega, x, y, t);
+    EXPECT_NEAR(u_decay[0], decay * u_init[0], 1.0e-14_rt);
+    EXPECT_NEAR(u_decay[1], decay * u_init[1], 1.0e-14_rt);
+
+    // A uniform (u0, v0) adds the translation of the pattern
+    const amrex::Real u0 = 0.5_rt;
+    const amrex::Real v0 = -0.25_rt;
+    const auto u_conv = uh::ctv_velocity(u0, v0, omega, x, y, t);
+    const auto u_shift = uh::ctv_velocity(
+        0.0_rt, 0.0_rt, omega, x - (u0 * t), y - (v0 * t), t);
+    EXPECT_NEAR(u_conv[0], u0 + u_shift[0], 1.0e-14_rt);
+    EXPECT_NEAR(u_conv[1], v0 + u_shift[1], 1.0e-14_rt);
+}
+
 } // namespace kynema_sgf_tests

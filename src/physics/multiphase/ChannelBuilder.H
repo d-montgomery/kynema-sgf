@@ -153,6 +153,9 @@ private:
     // Quantities for setting velocity in channels
     amrex::Gpu::DeviceVector<ChannelVelocityProfile> m_velocity_profile;
     amrex::Gpu::DeviceVector<amrex::Real> m_flow_speed;
+
+    // 1 if the segment is a solid ellipse (blanked interior), 0 otherwise
+    amrex::Gpu::DeviceVector<int> m_solid_interior;
 };
 } // namespace kynema_sgf::channelbuilder
 
