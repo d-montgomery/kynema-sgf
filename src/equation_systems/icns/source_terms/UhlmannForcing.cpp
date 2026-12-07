@@ -205,9 +205,9 @@ void find_reflections(
 UhlmannForcing::UhlmannForcing(const CFDSim& sim)
     : m_sim(sim), m_time(sim.time())
 {
-    amrex::ParmParse pp("DragForcing");
+    amrex::ParmParse pp("DragForcing.uhlmann");
     std::string kname = "roma3";
-    pp.query("uhlmann_kernel", kname);
+    pp.query("kernel", kname);
     kname = amrex::toLower(kname);
     if (kname == "roma3") {
         m_kernel = KernelType::Roma3;
@@ -215,26 +215,26 @@ UhlmannForcing::UhlmannForcing(const CFDSim& sim)
         m_kernel = KernelType::Peskin4;
     } else {
         amrex::Abort(
-            "DragForcing.uhlmann_kernel must be roma3 or peskin4, not " +
+            "DragForcing.uhlmann.kernel must be roma3 or peskin4, not " +
             kname);
     }
-    pp.query("uhlmann_geometry", m_geometry);
+    pp.query("geometry", m_geometry);
     m_geometry = amrex::toLower(m_geometry);
     if (m_geometry != "auto" && m_geometry != "channel_builder" &&
         m_geometry != "terrain") {
         amrex::Abort(
-            "DragForcing.uhlmann_geometry must be auto, channel_builder, or "
+            "DragForcing.uhlmann.geometry must be auto, channel_builder, or "
             "terrain, not " +
             m_geometry);
     }
-    pp.query("uhlmann_forcing_iterations", m_iterations);
+    pp.query("forcing_iterations", m_iterations);
     if (m_iterations < 1) {
-        amrex::Abort("DragForcing.uhlmann_forcing_iterations must be >= 1");
+        amrex::Abort("DragForcing.uhlmann.forcing_iterations must be >= 1");
     }
-    pp.query("uhlmann_accumulate_force", m_accumulate);
-    pp.query("uhlmann_interior_band", m_band);
+    pp.query("accumulate_force", m_accumulate);
+    pp.query("interior_band", m_band);
     std::string ext = "none";
-    pp.query("uhlmann_solid_extension", ext);
+    pp.query("solid_treatment", ext);
     ext = amrex::toLower(ext);
     if (ext == "none") {
         m_extension = SolidExtension::None;
@@ -242,7 +242,7 @@ UhlmannForcing::UhlmannForcing(const CFDSim& sim)
         m_extension = SolidExtension::OddReflection;
     } else {
         amrex::Abort(
-            "DragForcing.uhlmann_solid_extension must be none or "
+            "DragForcing.uhlmann.solid_treatment must be none or "
             "odd_reflection, not " +
             ext);
     }
@@ -301,14 +301,14 @@ void UhlmannForcing::compute_signed_distance(amrex::MultiFab& phi) const
     phi.setVal(0.0_rt);
     if (source == "channel_builder") {
         if (!phy_mgr.contains("ChannelBuilder")) {
-            amrex::Abort("uhlmann_geometry = channel_builder needs physics "
-                         "ChannelBuilder");
+            amrex::Abort("DragForcing.uhlmann.geometry = channel_builder needs "
+                         "physics ChannelBuilder");
         }
         phy_mgr.get<channelbuilder::ChannelBuilder>().compute_signed_distance(
             0, phi);
     } else {
         if (!m_sim.repo().field_exists("terrain_height")) {
-            amrex::Abort("uhlmann_geometry = terrain needs terrain_height");
+            amrex::Abort("DragForcing.uhlmann.geometry = terrain needs terrain_height");
         }
         const auto& geom = m_sim.mesh().Geom(0);
         const auto& dx = geom.CellSizeArray();
