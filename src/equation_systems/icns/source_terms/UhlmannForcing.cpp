@@ -263,6 +263,11 @@ UhlmannForcing::UhlmannForcing(const CFDSim& sim)
     if (!use_godunov) {
         amrex::Abort("DragForcing.ib_method = uhlmann requires Godunov");
     }
+
+    int diffusion_type = 1;
+    pp_incflo.query("diffusion_type", diffusion_type);
+    m_check_diffusion = (diffusion_type == 2) &&
+                        (m_extension == SolidExtension::OddReflection);
 }
 
 void UhlmannForcing::check_inputs() const
@@ -461,6 +466,48 @@ void UhlmannForcing::operator()(
     }
 }
 
+void UhlmannForcing::check_diffusion_number() const
+{
+    const auto& repo = m_sim.repo();
+    const auto dxinv = m_sim.mesh().Geom(0).InvCellSizeArray();
+    const amrex::Real dxinv2_max = amrex::max(
+        dxinv[0] * dxinv[0],
+        amrex::max(dxinv[1] * dxinv[1], dxinv[2] * dxinv[2]));
+    const amrex::MultiFab& mu = repo.get_field("velocity_mueff")(0);
+    const amrex::MultiFab& rho = repo.get_field("density")(0);
+    const bool has_mask = repo.int_field_exists("mask_cell");
+    const auto& mask_arrs = has_mask
+                                ? repo.get_int_field("mask_cell")(0).const_arrays()
+                                : amrex::MultiArray4<int const>();
+    const auto& mu_arrs = mu.const_arrays();
+    const auto& rho_arrs = rho.const_arrays();
+
+    amrex::Real rate = 0.0_rt;
+    rate += amrex::ParReduce(
+        amrex::TypeList<amrex::ReduceOpMax>{},
+        amrex::TypeList<amrex::Real>{}, mu, amrex::IntVect(0),
+        [=] AMREX_GPU_DEVICE(int box_no, int i, int j, int k)
+            -> amrex::GpuTuple<amrex::Real> {
+            const amrex::Real msk =
+                has_mask ? static_cast<amrex::Real>(mask_arrs[box_no](i, j, k))
+                         : 1.0_rt;
+            return msk * mu_arrs[box_no](i, j, k) /
+                   rho_arrs[box_no](i, j, k) * dxinv2_max;
+        });
+    amrex::ParallelAllReduce::Max<amrex::Real>(
+        rate, amrex::ParallelContext::CommunicatorSub());
+
+    constexpr amrex::Real diff_number_warn = 0.3_rt;
+    const amrex::Real diff_number = rate * m_time.delta_t();
+    if (diff_number > diff_number_warn) {
+        amrex::Print()
+            << "WARNING: diffusion number " << diff_number << " exceeds "
+            << diff_number_warn
+            << " (nu * dt * max(1/dz^2)) for implicit diffusion with "
+               "odd_reflection. Use a smaller time step.\n";
+    }
+}
+
 void UhlmannForcing::compute_force(amrex::MultiFab& src_term)
 {
     const auto& repo = m_sim.repo();
@@ -476,6 +523,9 @@ void UhlmannForcing::compute_force(amrex::MultiFab& src_term)
     if (step != m_force_step) {
         amrex::MultiFab::Copy(m_force_prev, m_force, 0, 0, AMREX_SPACEDIM, 0);
         m_force_step = step;
+        if (m_check_diffusion) {
+            check_diffusion_number();
+        }
     }
 
     const auto& vel = repo.get_field("velocity");
