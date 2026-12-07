@@ -180,6 +180,9 @@ private:
 
     void compute_force(amrex::MultiFab& src_term);
 
+    // Print a warning when nu * dt * max(1/dx^2) exceeds 0.3
+    void check_diffusion_number() const;
+
     const CFDSim& m_sim;
     const SimTime& m_time;
 
@@ -189,6 +192,7 @@ private:
     bool m_accumulate{true};
     amrex::Real m_band{2.0_rt};
     SolidExtension m_extension{SolidExtension::None};
+    bool m_check_diffusion{false};
 
     bool m_built{false};
     bool m_checked{false};
