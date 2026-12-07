@@ -264,10 +264,20 @@ UhlmannForcing::UhlmannForcing(const CFDSim& sim)
         amrex::Abort("DragForcing.ib_method = uhlmann requires Godunov");
     }
 
+    // The IB forcing estimate uses explicit diffusion, so the diffusion number
+    // limit depends on the solver's diffusion scheme. Thresholds for implicit
+    // (2) are from the odd-reflection study; Crank-Nicolson (1) is an estimate.
     int diffusion_type = 1;
     pp_incflo.query("diffusion_type", diffusion_type);
-    m_check_diffusion = (diffusion_type == 2) &&
-                        (m_extension == SolidExtension::OddReflection);
+    if (m_extension == SolidExtension::OddReflection) {
+        if (diffusion_type == 2) {
+            m_diff_number_warn = 0.3_rt;
+            m_diff_type = 2;
+        } else if (diffusion_type == 1) {
+            m_diff_number_warn = 0.42_rt;
+            m_diff_type = 1;
+        }
+    }
 }
 
 void UhlmannForcing::check_inputs() const
@@ -497,14 +507,13 @@ void UhlmannForcing::check_diffusion_number() const
     amrex::ParallelAllReduce::Max<amrex::Real>(
         rate, amrex::ParallelContext::CommunicatorSub());
 
-    constexpr amrex::Real diff_number_warn = 0.3_rt;
     const amrex::Real diff_number = rate * m_time.delta_t();
-    if (diff_number > diff_number_warn) {
+    if (diff_number > m_diff_number_warn) {
         amrex::Print()
             << "WARNING: diffusion number " << diff_number << " exceeds "
-            << diff_number_warn
-            << " (nu * dt * max(1/dz^2)) for implicit diffusion with "
-               "odd_reflection. Use a smaller time step.\n";
+            << m_diff_number_warn << " (nu * dt * max(1/dx^2)) for "
+            << "incflo.diffusion_type=" << m_diff_type
+            << " with odd_reflection. Use a smaller time step.\n";
     }
 }
 
@@ -523,7 +532,7 @@ void UhlmannForcing::compute_force(amrex::MultiFab& src_term)
     if (step != m_force_step) {
         amrex::MultiFab::Copy(m_force_prev, m_force, 0, 0, AMREX_SPACEDIM, 0);
         m_force_step = step;
-        if (m_check_diffusion) {
+        if (m_diff_number_warn > 0.0_rt) {
             check_diffusion_number();
         }
     }
