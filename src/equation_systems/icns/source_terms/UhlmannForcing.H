@@ -195,6 +195,9 @@ private:
     // Diffusion number threshold for the warning; 0 disables the check
     amrex::Real m_diff_number_warn{0.0_rt};
     int m_diff_type{0};
+    // Implicit fraction of the solver's diffusion step (1 implicit, 0.5 CN);
+    // zero keeps the explicit preliminary velocity
+    amrex::Real m_theta{0.0_rt};
 
     bool m_built{false};
     bool m_checked{false};
