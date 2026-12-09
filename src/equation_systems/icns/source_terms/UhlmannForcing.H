@@ -162,23 +162,46 @@ class UhlmannForcing
 public:
     explicit UhlmannForcing(const CFDSim& sim);
 
-    /* Mask of solid cells that keep the stair-step penalization */
-    const amrex::iMultiFab& interior_mask(const amrex::MultiFab& src_term);
+    /* Mask of solid cells on level lev that keep the stair-step penalization */
+    const amrex::iMultiFab& interior_mask(int lev);
 
     /* Add the immersed boundary force (acceleration units) to src_term.
-     * The force is computed at the NPH call and reused at the Old call.
+     * The force is computed for all levels at the NPH call of the finest
+     * level, once every level holds its other sources, and reused at the Old
+     * call.
      */
     void
     operator()(int lev, FieldState fstate, amrex::MultiFab& src_term);
 
 private:
+    /* Geometry and force of one AMR level. Markers and solid shell cells are
+     * owned by the finest level that covers them.
+     */
+    struct LevelData
+    {
+        bool built{false};
+        amrex::BoxArray ba;
+        amrex::DistributionMapping dm;
+        // Grids of the next finer level when the markers were found
+        amrex::BoxArray fine_ba;
+        amrex::iMultiFab interior;
+        amrex::MultiFab force;
+        amrex::MultiFab force_prev;
+        amrex::Vector<amrex::Gpu::DeviceVector<Marker>> markers;
+        amrex::Vector<amrex::Gpu::DeviceVector<Reflection>> reflections;
+        // Ghost cells of the preliminary velocity needed by the mirror points
+        amrex::IntVect reflect_ng{0};
+    };
+
     void check_inputs() const;
 
-    void ensure_geometry(const amrex::MultiFab& src_term);
+    void ensure_geometry();
 
-    void compute_signed_distance(amrex::MultiFab& phi) const;
+    void build_level(int lev, bool new_grids);
 
-    void compute_force(amrex::MultiFab& src_term);
+    void compute_signed_distance(int lev, amrex::MultiFab& phi) const;
+
+    void compute_force();
 
     // Print a warning when nu * dt * max(1/dx^2) exceeds m_diff_number_warn
     void check_diffusion_number() const;
@@ -199,18 +222,9 @@ private:
     // zero keeps the explicit preliminary velocity
     amrex::Real m_theta{0.0_rt};
 
-    bool m_built{false};
     bool m_checked{false};
-    amrex::BoxArray m_ba;
-    amrex::DistributionMapping m_dm;
-    amrex::iMultiFab m_interior;
-    amrex::MultiFab m_force;
-    amrex::MultiFab m_force_prev;
     int m_force_step{-1};
-    amrex::Vector<amrex::Gpu::DeviceVector<Marker>> m_markers;
-    amrex::Vector<amrex::Gpu::DeviceVector<Reflection>> m_reflections;
-    // Ghost cells of the preliminary velocity needed by the mirror points
-    amrex::IntVect m_reflect_ng{0};
+    amrex::Vector<LevelData> m_levels;
 };
 
 } // namespace kynema_sgf::pde::icns::uhlmann
