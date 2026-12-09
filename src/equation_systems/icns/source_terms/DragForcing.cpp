@@ -303,7 +303,7 @@ void DragForcing::operator()(
             : 0;
     const int use_pen_mask = m_use_uhlmann ? 1 : 0;
     auto const& pen_arrs =
-        m_use_uhlmann ? m_uhlmann->interior_mask(src_term).const_arrays()
+        m_use_uhlmann ? m_uhlmann->interior_mask(lev).const_arrays()
                       : amrex::MultiArray4<int const>();
     const int has_terrainz0 =
         this->m_sim.repo().field_exists("terrainz0") ? 1 : 0;

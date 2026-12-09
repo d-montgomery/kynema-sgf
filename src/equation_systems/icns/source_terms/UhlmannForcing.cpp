@@ -4,6 +4,9 @@
 #include "src/utilities/constants.H"
 #include "AMReX_ParmParse.H"
 #include "AMReX_ParallelDescriptor.H"
+#include "AMReX_MultiFabUtil.H"
+
+#include <algorithm>
 
 namespace kynema_sgf::pde::icns::uhlmann {
 
@@ -292,13 +295,10 @@ void UhlmannForcing::check_inputs() const
         amrex::Abort(
             "DragForcing.ib_method = uhlmann does not support mesh mapping");
     }
-    if (m_sim.mesh().finestLevel() > 0) {
-        amrex::Abort(
-            "DragForcing.ib_method = uhlmann supports a single level only");
-    }
 }
 
-void UhlmannForcing::compute_signed_distance(amrex::MultiFab& phi) const
+void UhlmannForcing::compute_signed_distance(
+    const int lev, amrex::MultiFab& phi) const
 {
     const auto& phy_mgr = m_sim.physics_manager();
     std::string source = m_geometry;
@@ -321,16 +321,16 @@ void UhlmannForcing::compute_signed_distance(amrex::MultiFab& phi) const
                          "physics ChannelBuilder");
         }
         phy_mgr.get<channelbuilder::ChannelBuilder>().compute_signed_distance(
-            0, phi);
+            lev, phi);
     } else {
         if (!m_sim.repo().field_exists("terrain_height")) {
             amrex::Abort("DragForcing.uhlmann.geometry = terrain needs terrain_height");
         }
-        const auto& geom = m_sim.mesh().Geom(0);
+        const auto& geom = m_sim.mesh().Geom(lev);
         const auto& dx = geom.CellSizeArray();
         const auto& prob_lo = geom.ProbLoArray();
         const auto& eta_arrs =
-            m_sim.repo().get_field("terrain_height")(0).const_arrays();
+            m_sim.repo().get_field("terrain_height")(lev).const_arrays();
         auto phi_arrs = phi.arrays();
         // phi = (z - eta) / sqrt(1 + |grad eta|^2)
         amrex::ParallelFor(
@@ -347,23 +347,51 @@ void UhlmannForcing::compute_signed_distance(amrex::MultiFab& phi) const
             });
         amrex::Gpu::streamSynchronize();
     }
-    phi.FillBoundary(m_sim.mesh().Geom(0).periodicity());
+    phi.FillBoundary(m_sim.mesh().Geom(lev).periodicity());
 }
 
-void UhlmannForcing::ensure_geometry(const amrex::MultiFab& src_term)
+void UhlmannForcing::ensure_geometry()
 {
-    if (m_built && src_term.boxArray() == m_ba &&
-        src_term.DistributionMap() == m_dm) {
-        return;
-    }
     if (!m_checked) {
         check_inputs();
         m_checked = true;
     }
 
-    m_ba = src_term.boxArray();
-    m_dm = src_term.DistributionMap();
-    const auto& geom = m_sim.mesh().Geom(0);
+    const auto& mesh = m_sim.mesh();
+    const int nlevels = m_sim.repo().num_active_levels();
+    if (static_cast<int>(m_levels.size()) != nlevels) {
+        m_levels.resize(nlevels);
+    }
+    for (int lev = 0; lev < nlevels; ++lev) {
+        auto& ld = m_levels[lev];
+        const bool new_grids = !ld.built || ld.ba != mesh.boxArray(lev) ||
+                               ld.dm != mesh.DistributionMap(lev);
+        // Marker ownership depends on the grids of the next finer level
+        const amrex::BoxArray fine_ba = (lev + 1 < nlevels)
+                                            ? mesh.boxArray(lev + 1)
+                                            : amrex::BoxArray();
+        if (new_grids || !(fine_ba == ld.fine_ba)) {
+            build_level(lev, new_grids);
+        }
+    }
+}
+
+void UhlmannForcing::build_level(const int lev, const bool new_grids)
+{
+    const auto& mesh = m_sim.mesh();
+    const int nlevels = static_cast<int>(m_levels.size());
+    auto& ld = m_levels[lev];
+    ld.ba = mesh.boxArray(lev);
+    ld.dm = mesh.DistributionMap(lev);
+    ld.fine_ba =
+        (lev + 1 < nlevels) ? mesh.boxArray(lev + 1) : amrex::BoxArray();
+    // Cells of this level covered by the next finer level
+    amrex::BoxArray covered = ld.fine_ba;
+    if (!covered.empty()) {
+        covered.coarsen(mesh.refRatio(lev));
+    }
+
+    const auto& geom = mesh.Geom(lev);
     const amrex::Box& domain = geom.Domain();
     const auto& dx = geom.CellSizeArray();
     const auto& prob_lo = geom.ProbLoArray();
@@ -371,20 +399,36 @@ void UhlmannForcing::ensure_geometry(const amrex::MultiFab& src_term)
     for (int d = 0; d < AMREX_SPACEDIM; ++d) {
         is_periodic[d] = geom.isPeriodic(d) ? 1 : 0;
     }
+    auto is_covered = [&](const amrex::IntVect& iv) {
+        if (covered.empty()) {
+            return false;
+        }
+        amrex::IntVect ivp = iv;
+        for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+            if (is_periodic[d] != 0) {
+                const int n = domain.length(d);
+                ivp[d] = domain.smallEnd(d) +
+                         ((((ivp[d] - domain.smallEnd(d)) % n) + n) % n);
+            }
+        }
+        return covered.contains(ivp);
+    };
 
-    amrex::MultiFab phi(m_ba, m_dm, 1, 1);
-    compute_signed_distance(phi);
+    amrex::MultiFab phi(ld.ba, ld.dm, 1, 1);
+    compute_signed_distance(lev, phi);
 
-    m_interior.define(m_ba, m_dm, 1, 0);
-    m_force.define(m_ba, m_dm, AMREX_SPACEDIM, 0);
-    m_force_prev.define(m_ba, m_dm, AMREX_SPACEDIM, 0);
-    m_force.setVal(0.0_rt);
-    m_force_prev.setVal(0.0_rt);
-    m_force_step = -1;
-    m_markers.clear();
-    m_markers.resize(phi.local_size());
-    m_reflections.clear();
-    m_reflections.resize(phi.local_size());
+    ld.interior.define(ld.ba, ld.dm, 1, 0);
+    if (new_grids) {
+        ld.force.define(ld.ba, ld.dm, AMREX_SPACEDIM, 0);
+        ld.force_prev.define(ld.ba, ld.dm, AMREX_SPACEDIM, 0);
+        ld.force.setVal(0.0_rt);
+        ld.force_prev.setVal(0.0_rt);
+        m_force_step = -1;
+    }
+    ld.markers.clear();
+    ld.markers.resize(phi.local_size());
+    ld.reflections.clear();
+    ld.reflections.resize(phi.local_size());
     const bool reflect = (m_extension == SolidExtension::OddReflection);
     int reflect_ng[AMREX_SPACEDIM] = {0};
 
@@ -402,14 +446,27 @@ void UhlmannForcing::ensure_geometry(const amrex::MultiFab& src_term)
             bx, domain, is_periodic, dx, hphi.const_array(), m_band,
             hmask.array());
         amrex::Gpu::htod_memcpy(
-            m_interior[mfi].dataPtr(), hmask.dataPtr(),
+            ld.interior[mfi].dataPtr(), hmask.dataPtr(),
             hmask.size() * sizeof(int));
 
         amrex::Vector<Marker> hmarkers;
         find_markers(
             bx, domain, is_periodic, prob_lo, dx, hphi.const_array(),
             hmarkers);
-        auto& dmarkers = m_markers[mfi.LocalIndex()];
+        // A finer level owns the markers in the cells it covers
+        hmarkers.erase(
+            std::remove_if(
+                hmarkers.begin(), hmarkers.end(),
+                [&](const Marker& mk) {
+                    amrex::IntVect iv;
+                    for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+                        iv[d] = static_cast<int>(
+                            std::floor((mk.pos[d] - prob_lo[d]) / dx[d]));
+                    }
+                    return is_covered(iv);
+                }),
+            hmarkers.end());
+        auto& dmarkers = ld.markers[mfi.LocalIndex()];
         dmarkers.resize(hmarkers.size());
         amrex::Gpu::copy(
             amrex::Gpu::hostToDevice, hmarkers.begin(), hmarkers.end(),
@@ -421,6 +478,14 @@ void UhlmannForcing::ensure_geometry(const amrex::MultiFab& src_term)
             find_reflections(
                 bx, domain, is_periodic, prob_lo, dx, hphi.const_array(),
                 m_band, hrefl);
+            hrefl.erase(
+                std::remove_if(
+                    hrefl.begin(), hrefl.end(),
+                    [&](const Reflection& rf) {
+                        return is_covered(amrex::IntVect(
+                            AMREX_D_DECL(rf.iv[0], rf.iv[1], rf.iv[2])));
+                    }),
+                hrefl.end());
             // Trilinear interpolation at the mirror point needs the cell
             // below and above it
             for (const auto& rf : hrefl) {
@@ -432,7 +497,7 @@ void UhlmannForcing::ensure_geometry(const amrex::MultiFab& src_term)
                     reflect_ng[e] = amrex::max(reflect_ng[e], off + 1);
                 }
             }
-            auto& drefl = m_reflections[mfi.LocalIndex()];
+            auto& drefl = ld.reflections[mfi.LocalIndex()];
             drefl.resize(hrefl.size());
             amrex::Gpu::copy(
                 amrex::Gpu::hostToDevice, hrefl.begin(), hrefl.end(),
@@ -441,70 +506,77 @@ void UhlmannForcing::ensure_geometry(const amrex::MultiFab& src_term)
         }
     }
     amrex::Gpu::streamSynchronize();
+    const std::string where =
+        (nlevels > 1) ? " on level " + std::to_string(lev) : "";
     amrex::ParallelDescriptor::ReduceLongSum(nmarkers);
     amrex::Print() << "DragForcing (uhlmann): " << nmarkers
-                   << " Lagrangian markers" << std::endl;
+                   << " Lagrangian markers" << where << std::endl;
     if (reflect) {
         amrex::ParallelDescriptor::ReduceIntMax(reflect_ng, AMREX_SPACEDIM);
         amrex::ParallelDescriptor::ReduceLongSum(nreflect);
         amrex::Print() << "DragForcing (uhlmann): " << nreflect
-                       << " odd-reflection solid cells" << std::endl;
+                       << " odd-reflection solid cells" << where << std::endl;
     }
-    m_reflect_ng = amrex::IntVect(AMREX_D_DECL(
+    ld.reflect_ng = amrex::IntVect(AMREX_D_DECL(
         reflect_ng[0], reflect_ng[1], reflect_ng[2]));
-    m_built = true;
+    ld.built = true;
 }
 
-const amrex::iMultiFab&
-UhlmannForcing::interior_mask(const amrex::MultiFab& src_term)
+const amrex::iMultiFab& UhlmannForcing::interior_mask(const int lev)
 {
-    ensure_geometry(src_term);
-    return m_interior;
+    ensure_geometry();
+    return m_levels[lev].interior;
 }
 
 void UhlmannForcing::operator()(
     const int lev, const FieldState fstate, amrex::MultiFab& src_term)
 {
-    if (lev > 0) {
-        amrex::Abort(
-            "DragForcing.ib_method = uhlmann supports a single level only");
-    }
-    ensure_geometry(src_term);
+    ensure_geometry();
     if (fstate == FieldState::NPH) {
-        compute_force(src_term);
+        // Coarser levels receive their force here too: the preliminary
+        // velocity solve couples all levels and needs every level's sources
+        if (lev == static_cast<int>(m_levels.size()) - 1) {
+            compute_force();
+        }
     } else {
-        amrex::MultiFab::Add(src_term, m_force, 0, 0, AMREX_SPACEDIM, 0);
+        amrex::MultiFab::Add(
+            src_term, m_levels[lev].force, 0, 0, AMREX_SPACEDIM, 0);
     }
 }
 
 void UhlmannForcing::check_diffusion_number() const
 {
     const auto& repo = m_sim.repo();
-    const auto dxinv = m_sim.mesh().Geom(0).InvCellSizeArray();
-    const amrex::Real dxinv2_max = amrex::max(
-        dxinv[0] * dxinv[0],
-        amrex::max(dxinv[1] * dxinv[1], dxinv[2] * dxinv[2]));
-    const amrex::MultiFab& mu = repo.get_field("velocity_mueff")(0);
-    const amrex::MultiFab& rho = repo.get_field("density")(0);
     const bool has_mask = repo.int_field_exists("mask_cell");
-    const auto& mask_arrs = has_mask
-                                ? repo.get_int_field("mask_cell")(0).const_arrays()
-                                : amrex::MultiArray4<int const>();
-    const auto& mu_arrs = mu.const_arrays();
-    const auto& rho_arrs = rho.const_arrays();
-
     amrex::Real rate = 0.0_rt;
-    rate += amrex::ParReduce(
-        amrex::TypeList<amrex::ReduceOpMax>{},
-        amrex::TypeList<amrex::Real>{}, mu, amrex::IntVect(0),
-        [=] AMREX_GPU_DEVICE(int box_no, int i, int j, int k)
-            -> amrex::GpuTuple<amrex::Real> {
-            const amrex::Real msk =
-                has_mask ? static_cast<amrex::Real>(mask_arrs[box_no](i, j, k))
-                         : 1.0_rt;
-            return msk * mu_arrs[box_no](i, j, k) /
-                   rho_arrs[box_no](i, j, k) * dxinv2_max;
-        });
+    for (int lev = 0; lev < repo.num_active_levels(); ++lev) {
+        const auto dxinv = m_sim.mesh().Geom(lev).InvCellSizeArray();
+        const amrex::Real dxinv2_max = amrex::max(
+            dxinv[0] * dxinv[0],
+            amrex::max(dxinv[1] * dxinv[1], dxinv[2] * dxinv[2]));
+        const amrex::MultiFab& mu = repo.get_field("velocity_mueff")(lev);
+        const amrex::MultiFab& rho = repo.get_field("density")(lev);
+        const auto& mask_arrs =
+            has_mask ? repo.get_int_field("mask_cell")(lev).const_arrays()
+                     : amrex::MultiArray4<int const>();
+        const auto& mu_arrs = mu.const_arrays();
+        const auto& rho_arrs = rho.const_arrays();
+
+        rate = amrex::max(
+            rate,
+            amrex::ParReduce(
+                amrex::TypeList<amrex::ReduceOpMax>{},
+                amrex::TypeList<amrex::Real>{}, mu, amrex::IntVect(0),
+                [=] AMREX_GPU_DEVICE(int box_no, int i, int j, int k)
+                    -> amrex::GpuTuple<amrex::Real> {
+                    const amrex::Real msk =
+                        has_mask ? static_cast<amrex::Real>(
+                                       mask_arrs[box_no](i, j, k))
+                                 : 1.0_rt;
+                    return msk * mu_arrs[box_no](i, j, k) /
+                           rho_arrs[box_no](i, j, k) * dxinv2_max;
+                }));
+    }
     amrex::ParallelAllReduce::Max<amrex::Real>(
         rate, amrex::ParallelContext::CommunicatorSub());
 
@@ -518,20 +590,28 @@ void UhlmannForcing::check_diffusion_number() const
     }
 }
 
-void UhlmannForcing::compute_force(amrex::MultiFab& src_term)
+void UhlmannForcing::compute_force()
 {
     const auto& repo = m_sim.repo();
-    const auto& geom = m_sim.mesh().Geom(0);
-    const auto& dx = geom.CellSizeArray();
-    const auto& prob_lo = geom.ProbLoArray();
+    const auto& mesh = m_sim.mesh();
+    const int nlevels = static_cast<int>(m_levels.size());
     const amrex::Real dt = m_time.delta_t();
     const auto ktype = m_kernel;
+
+    // The source term interface holds a const CFDSim, but the force goes to
+    // the source term of every level and the implicit preliminary velocity
+    // needs the ICNS system and its velocity work array
+    auto& icns = const_cast<CFDSim&>(m_sim).pde_manager().icns();
+    auto& src_term = icns.fields().src_term;
 
     // The force from the previous time step is the starting point when
     // accumulating. Repeated NPH calls within a step start from the same one.
     const int step = m_time.time_index();
     if (step != m_force_step) {
-        amrex::MultiFab::Copy(m_force_prev, m_force, 0, 0, AMREX_SPACEDIM, 0);
+        for (auto& ld : m_levels) {
+            amrex::MultiFab::Copy(
+                ld.force_prev, ld.force, 0, 0, AMREX_SPACEDIM, 0);
+        }
         m_force_step = step;
         if (m_diff_number_warn > 0.0_rt) {
             check_diffusion_number();
@@ -540,61 +620,78 @@ void UhlmannForcing::compute_force(amrex::MultiFab& src_term)
 
     const auto& vel = repo.get_field("velocity");
     const auto& rho = repo.get_field("density");
-    const auto& uo_arrs = vel.state(FieldState::Old)(0).const_arrays();
-    const auto& rho_o_arrs = rho.state(FieldState::Old)(0).const_arrays();
-    const auto& rho_n_arrs = rho.state(FieldState::New)(0).const_arrays();
-    const auto& rho_h_arrs = rho.state(FieldState::NPH)(0).const_arrays();
     // Godunov stores a single state for the advection and diffusion terms
-    const auto& conv_arrs =
-        repo.get_field("velocity_conv_term")(0).const_arrays();
-    const auto& diff_arrs =
-        repo.get_field("velocity_diff_term")(0).const_arrays();
+    const auto& conv = repo.get_field("velocity_conv_term");
+    const auto& diff = repo.get_field("velocity_diff_term");
     const bool has_mask = repo.int_field_exists("mask_cell");
-    const auto& mask_arrs = has_mask
-                                ? repo.get_int_field("mask_cell")(0).const_arrays()
-                                : amrex::MultiArray4<int const>();
-    const auto& src_arrs = src_term.arrays();
-    const auto& fprev_arrs = m_force_prev.const_arrays();
+    auto mask_arrays = [&](const int lev) {
+        return has_mask ? repo.get_int_field("mask_cell")(lev).const_arrays()
+                        : amrex::MultiArray4<int const>();
+    };
     const amrex::Real acc = m_accumulate ? 1.0_rt : 0.0_rt;
 
     constexpr int ng = 3;
-    amrex::MultiFab ut(
-        m_ba, m_dm, AMREX_SPACEDIM, amrex::max(amrex::IntVect(ng), m_reflect_ng));
-    amrex::MultiFab fsp(m_ba, m_dm, AMREX_SPACEDIM, ng);
-    amrex::MultiFab ftot(m_ba, m_dm, AMREX_SPACEDIM, 0);
-    ut.setVal(0.0_rt);
-    const auto& ut_arrs = ut.arrays();
-    const auto& ftot_arrs = ftot.arrays();
-    const auto& fsp_arrs = fsp.const_arrays();
+    int ng_ut = ng;
+    for (const auto& ld : m_levels) {
+        ng_ut = amrex::max(ng_ut, ld.reflect_ng.max());
+    }
+    // Scratch field over all levels so fine ghost cells can be interpolated
+    // from the coarser level
+    auto ut = repo.create_scratch_field(AMREX_SPACEDIM, ng_ut, FieldLoc::CELL);
+    amrex::Vector<amrex::MultiFab> fsp(nlevels);
+    amrex::Vector<amrex::MultiFab> ftot(nlevels);
+    for (int lev = 0; lev < nlevels; ++lev) {
+        const auto& ld = m_levels[lev];
+        (*ut)(lev).setVal(0.0_rt);
+        fsp[lev].define(ld.ba, ld.dm, AMREX_SPACEDIM, ng);
+        ftot[lev].define(ld.ba, ld.dm, AMREX_SPACEDIM, 0);
+    }
 
     // Preliminary velocity, same as predictor_rhs with explicit diffusion
-    amrex::ParallelFor(
-        ut, amrex::IntVect(0), AMREX_SPACEDIM,
-        [=] AMREX_GPU_DEVICE(int nbx, int i, int j, int k, int n) {
-            const amrex::Real msk =
-                has_mask ? static_cast<amrex::Real>(mask_arrs[nbx](i, j, k))
-                         : 1.0_rt;
-            const amrex::Real rho_n = rho_n_arrs[nbx](i, j, k);
-            const amrex::Real rho_h = rho_h_arrs[nbx](i, j, k);
-            const amrex::Real f0 = acc * fprev_arrs[nbx](i, j, k, n);
-            ut_arrs[nbx](i, j, k, n) =
-                ((rho_o_arrs[nbx](i, j, k) * uo_arrs[nbx](i, j, k, n)) +
-                 (msk * dt *
-                  (conv_arrs[nbx](i, j, k, n) + diff_arrs[nbx](i, j, k, n) +
-                   (rho_h * (src_arrs[nbx](i, j, k, n) + f0))))) /
-                rho_n;
-            ftot_arrs[nbx](i, j, k, n) = f0;
-        });
+    for (int lev = 0; lev < nlevels; ++lev) {
+        const auto& uo_arrs = vel.state(FieldState::Old)(lev).const_arrays();
+        const auto& rho_o_arrs = rho.state(FieldState::Old)(lev).const_arrays();
+        const auto& rho_n_arrs = rho.state(FieldState::New)(lev).const_arrays();
+        const auto& rho_h_arrs = rho.state(FieldState::NPH)(lev).const_arrays();
+        const auto& conv_arrs = conv(lev).const_arrays();
+        const auto& diff_arrs = diff(lev).const_arrays();
+        const auto& mask_arrs = mask_arrays(lev);
+        const auto& src_arrs = src_term(lev).const_arrays();
+        const auto& fprev_arrs = m_levels[lev].force_prev.const_arrays();
+        const auto& ut_arrs = (*ut)(lev).arrays();
+        const auto& ftot_arrs = ftot[lev].arrays();
+        amrex::ParallelFor(
+            (*ut)(lev), amrex::IntVect(0), AMREX_SPACEDIM,
+            [=] AMREX_GPU_DEVICE(int nbx, int i, int j, int k, int n) {
+                const amrex::Real msk =
+                    has_mask ? static_cast<amrex::Real>(mask_arrs[nbx](i, j, k))
+                             : 1.0_rt;
+                const amrex::Real rho_n = rho_n_arrs[nbx](i, j, k);
+                const amrex::Real rho_h = rho_h_arrs[nbx](i, j, k);
+                const amrex::Real f0 = acc * fprev_arrs[nbx](i, j, k, n);
+                ut_arrs[nbx](i, j, k, n) =
+                    ((rho_o_arrs[nbx](i, j, k) * uo_arrs[nbx](i, j, k, n)) +
+                     (msk * dt *
+                      (conv_arrs[nbx](i, j, k, n) +
+                       diff_arrs[nbx](i, j, k, n) +
+                       (rho_h * (src_arrs[nbx](i, j, k, n) + f0))))) /
+                    rho_n;
+                ftot_arrs[nbx](i, j, k, n) = f0;
+            });
+    }
     amrex::Gpu::streamSynchronize();
-
-    const amrex::Real hvol_inv =
-        1.0_rt / (AMREX_D_TERM(dx[0], *dx[1], *dx[2]));
 
     // Add the force increment in fsp to the total and update the
     // preliminary velocity
-    auto apply_increment = [&]() {
+    auto apply_increment = [&](const int lev) {
+        const auto& mask_arrs = mask_arrays(lev);
+        const auto& rho_n_arrs = rho.state(FieldState::New)(lev).const_arrays();
+        const auto& rho_h_arrs = rho.state(FieldState::NPH)(lev).const_arrays();
+        const auto& fsp_arrs = fsp[lev].const_arrays();
+        const auto& ftot_arrs = ftot[lev].arrays();
+        const auto& ut_arrs = (*ut)(lev).arrays();
         amrex::ParallelFor(
-            ut, amrex::IntVect(0), AMREX_SPACEDIM,
+            (*ut)(lev), amrex::IntVect(0), AMREX_SPACEDIM,
             [=] AMREX_GPU_DEVICE(int nbx, int i, int j, int k, int n) {
                 const amrex::Real msk =
                     has_mask ? static_cast<amrex::Real>(mask_arrs[nbx](i, j, k))
@@ -607,141 +704,185 @@ void UhlmannForcing::compute_force(amrex::MultiFab& src_term)
         amrex::Gpu::streamSynchronize();
     };
 
+    // Fill the ghost cells of the preliminary velocity. Coarse-fine ghost
+    // cells are interpolated from the next coarser level.
+    const amrex::Real fill_time = m_time.new_time();
+    auto fill_ut = [&](const int lev) {
+        if (lev == 0) {
+            (*ut)(lev).FillBoundary(mesh.Geom(lev).periodicity());
+        } else {
+            ut->fillpatch(lev, fill_time, (*ut)(lev), amrex::IntVect(ng_ut));
+        }
+    };
+
     const bool reflect = (m_extension == SolidExtension::OddReflection);
-    const amrex::Box& domain = geom.Domain();
-    amrex::GpuArray<int, AMREX_SPACEDIM> dlo;
-    amrex::GpuArray<int, AMREX_SPACEDIM> dhi;
-    amrex::GpuArray<int, AMREX_SPACEDIM> is_periodic;
-    for (int d = 0; d < AMREX_SPACEDIM; ++d) {
-        dlo[d] = domain.smallEnd(d);
-        dhi[d] = domain.bigEnd(d);
-        is_periodic[d] = geom.isPeriodic(d) ? 1 : 0;
-    }
 
     // Implicit preliminary velocity. Solves
     // (rho^{n+1} - theta dt div(mu grad)) u = rhs with the solver's own
-    // diffusion operator and linear solver, so the marker interpolation sees
-    // the velocity the solver will produce. The accumulated force is part of
-    // the right-hand side, as in the solver. The velocity field's new state is
-    // the solver's work array; it is saved and restored around the solve.
+    // diffusion operator and composite multilevel linear solver, so the
+    // marker interpolation sees the velocity the solver will produce. The
+    // accumulated force is part of the right-hand side, as in the solver. The
+    // velocity field's new state is the solver's work array; it is saved and
+    // restored around the solve.
     const bool implicit_pred = (m_theta > 0.0_rt);
     if (implicit_pred) {
         const amrex::Real theta = m_theta;
+        auto& unew = icns.fields().field;
+        amrex::Vector<amrex::MultiFab> saved(nlevels);
+        for (int lev = 0; lev < nlevels; ++lev) {
+            const amrex::IntVect ng_new = unew(lev).nGrowVect();
+            saved[lev].define(
+                m_levels[lev].ba, m_levels[lev].dm, AMREX_SPACEDIM, ng_new);
+            amrex::MultiFab::Copy(
+                saved[lev], unew(lev), 0, 0, AMREX_SPACEDIM, ng_new);
 
-        // The source term interface holds a const CFDSim, but the solve
-        // needs the ICNS system and its velocity work array
-        auto& icns = const_cast<CFDSim&>(m_sim).pde_manager().icns();
-        amrex::MultiFab& unew = icns.fields().field(0);
-        const amrex::IntVect ng_new = unew.nGrowVect();
-        amrex::MultiFab saved(m_ba, m_dm, AMREX_SPACEDIM, ng_new);
-        amrex::MultiFab::Copy(saved, unew, 0, 0, AMREX_SPACEDIM, ng_new);
-
-        // Same right-hand side as predictor_rhs, divided by rho^{n+1}
-        const auto& un_arrs = unew.arrays();
-        amrex::ParallelFor(
-            unew, amrex::IntVect(0), AMREX_SPACEDIM,
-            [=] AMREX_GPU_DEVICE(int nbx, int i, int j, int k, int n) {
-                const amrex::Real msk =
-                    has_mask ? static_cast<amrex::Real>(mask_arrs[nbx](i, j, k))
-                             : 1.0_rt;
-                const amrex::Real f0 = acc * fprev_arrs[nbx](i, j, k, n);
-                un_arrs[nbx](i, j, k, n) =
-                    ((rho_o_arrs[nbx](i, j, k) * uo_arrs[nbx](i, j, k, n)) +
-                     (msk * dt *
-                      (conv_arrs[nbx](i, j, k, n) +
-                       ((1.0_rt - theta) * diff_arrs[nbx](i, j, k, n)) +
-                       (rho_h_arrs[nbx](i, j, k) *
-                        (src_arrs[nbx](i, j, k, n) + f0))))) /
-                    rho_n_arrs[nbx](i, j, k);
-            });
+            // Same right-hand side as predictor_rhs, divided by rho^{n+1}
+            const auto& uo_arrs = vel.state(FieldState::Old)(lev).const_arrays();
+            const auto& rho_o_arrs =
+                rho.state(FieldState::Old)(lev).const_arrays();
+            const auto& rho_n_arrs =
+                rho.state(FieldState::New)(lev).const_arrays();
+            const auto& rho_h_arrs =
+                rho.state(FieldState::NPH)(lev).const_arrays();
+            const auto& conv_arrs = conv(lev).const_arrays();
+            const auto& diff_arrs = diff(lev).const_arrays();
+            const auto& mask_arrs = mask_arrays(lev);
+            const auto& src_arrs = src_term(lev).const_arrays();
+            const auto& fprev_arrs = m_levels[lev].force_prev.const_arrays();
+            const auto& un_arrs = unew(lev).arrays();
+            amrex::ParallelFor(
+                unew(lev), amrex::IntVect(0), AMREX_SPACEDIM,
+                [=] AMREX_GPU_DEVICE(int nbx, int i, int j, int k, int n) {
+                    const amrex::Real msk =
+                        has_mask
+                            ? static_cast<amrex::Real>(mask_arrs[nbx](i, j, k))
+                            : 1.0_rt;
+                    const amrex::Real f0 = acc * fprev_arrs[nbx](i, j, k, n);
+                    un_arrs[nbx](i, j, k, n) =
+                        ((rho_o_arrs[nbx](i, j, k) * uo_arrs[nbx](i, j, k, n)) +
+                         (msk * dt *
+                          (conv_arrs[nbx](i, j, k, n) +
+                           ((1.0_rt - theta) * diff_arrs[nbx](i, j, k, n)) +
+                           (rho_h_arrs[nbx](i, j, k) *
+                            (src_arrs[nbx](i, j, k, n) + f0))))) /
+                        rho_n_arrs[nbx](i, j, k);
+                });
+        }
         amrex::Gpu::streamSynchronize();
 
         icns.solve(theta * dt);
 
-        amrex::MultiFab::Copy(ut, unew, 0, 0, AMREX_SPACEDIM, 0);
-        amrex::Gpu::streamSynchronize();
-        amrex::MultiFab::Copy(unew, saved, 0, 0, AMREX_SPACEDIM, ng_new);
+        for (int lev = 0; lev < nlevels; ++lev) {
+            amrex::MultiFab::Copy((*ut)(lev), unew(lev), 0, 0, AMREX_SPACEDIM, 0);
+            amrex::Gpu::streamSynchronize();
+            amrex::MultiFab::Copy(
+                unew(lev), saved[lev], 0, 0, AMREX_SPACEDIM,
+                saved[lev].nGrowVect());
+        }
     }
 
-    for (int iter = 0; iter < m_iterations; ++iter) {
-        if (reflect) {
-            // Direct forcing of the solid shell to the odd reflection of the
-            // preliminary velocity at the mirror points
-            ut.FillBoundary(geom.periodicity());
-            fsp.setVal(0.0_rt);
-            for (amrex::MFIter mfi(ut); mfi.isValid(); ++mfi) {
-                const auto& refl = m_reflections[mfi.LocalIndex()];
-                const int nr = static_cast<int>(refl.size());
-                if (nr == 0) {
-                    continue;
+    // Direct forcing of the solid shell of level lev to the odd reflection of
+    // the preliminary velocity at the mirror points
+    auto reflection_forcing = [&](const int lev) {
+        const auto& geom = mesh.Geom(lev);
+        const auto& dx = geom.CellSizeArray();
+        const auto& prob_lo = geom.ProbLoArray();
+        const amrex::Box& domain = geom.Domain();
+        amrex::GpuArray<int, AMREX_SPACEDIM> dlo;
+        amrex::GpuArray<int, AMREX_SPACEDIM> dhi;
+        amrex::GpuArray<int, AMREX_SPACEDIM> is_periodic;
+        for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+            dlo[d] = domain.smallEnd(d);
+            dhi[d] = domain.bigEnd(d);
+            is_periodic[d] = geom.isPeriodic(d) ? 1 : 0;
+        }
+        const auto& mask_arrs = mask_arrays(lev);
+        const auto& rho_n_arrs = rho.state(FieldState::New)(lev).const_arrays();
+        const auto& rho_h_arrs = rho.state(FieldState::NPH)(lev).const_arrays();
+        auto& u_lev = (*ut)(lev);
+
+        fill_ut(lev);
+        fsp[lev].setVal(0.0_rt);
+        for (amrex::MFIter mfi(u_lev); mfi.isValid(); ++mfi) {
+            const auto& refl = m_levels[lev].reflections[mfi.LocalIndex()];
+            const int nr = static_cast<int>(refl.size());
+            if (nr == 0) {
+                continue;
+            }
+            const Reflection* rptr = refl.data();
+            const int nbx = mfi.LocalIndex();
+            const auto& u = u_lev.const_array(mfi);
+            const auto& f = fsp[lev].array(mfi);
+            amrex::ParallelFor(nr, [=] AMREX_GPU_DEVICE(int r) {
+                const Reflection& rf = rptr[r];
+                const int i = rf.iv[0];
+                const int j = rf.iv[1];
+                const int k = rf.iv[2];
+                if (has_mask && mask_arrs[nbx](i, j, k) == 0) {
+                    return;
                 }
-                const Reflection* rptr = refl.data();
-                const int nbx = mfi.LocalIndex();
-                const auto& u = ut.const_array(mfi);
-                const auto& f = fsp.array(mfi);
-                amrex::ParallelFor(nr, [=] AMREX_GPU_DEVICE(int r) {
-                    const Reflection& rf = rptr[r];
-                    const int i = rf.iv[0];
-                    const int j = rf.iv[1];
-                    const int k = rf.iv[2];
-                    if (has_mask && mask_arrs[nbx](i, j, k) == 0) {
-                        return;
-                    }
-                    int i0[AMREX_SPACEDIM];
-                    amrex::Real fr[AMREX_SPACEDIM];
-                    for (int d = 0; d < AMREX_SPACEDIM; ++d) {
-                        const amrex::Real s =
-                            ((rf.pos[d] - prob_lo[d]) / dx[d]) - 0.5_rt;
-                        const amrex::Real fl = std::floor(s);
-                        i0[d] = static_cast<int>(fl);
-                        fr[d] = s - fl;
-                    }
-                    amrex::Real um[AMREX_SPACEDIM] = {0.0_rt};
-                    for (int c = 0; c < 2; ++c) {
-                        for (int b = 0; b < 2; ++b) {
-                            for (int a = 0; a < 2; ++a) {
-                                const int off[AMREX_SPACEDIM] = {a, b, c};
-                                int idx[AMREX_SPACEDIM];
-                                amrex::Real wt = 1.0_rt;
-                                for (int d = 0; d < AMREX_SPACEDIM; ++d) {
-                                    idx[d] = i0[d] + off[d];
-                                    if (is_periodic[d] == 0) {
-                                        idx[d] = amrex::max(
-                                            dlo[d], amrex::min(dhi[d], idx[d]));
-                                    }
-                                    wt *= (off[d] == 1) ? fr[d]
-                                                        : (1.0_rt - fr[d]);
+                int i0[AMREX_SPACEDIM];
+                amrex::Real fr[AMREX_SPACEDIM];
+                for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+                    const amrex::Real s =
+                        ((rf.pos[d] - prob_lo[d]) / dx[d]) - 0.5_rt;
+                    const amrex::Real fl = std::floor(s);
+                    i0[d] = static_cast<int>(fl);
+                    fr[d] = s - fl;
+                }
+                amrex::Real um[AMREX_SPACEDIM] = {0.0_rt};
+                for (int c = 0; c < 2; ++c) {
+                    for (int b = 0; b < 2; ++b) {
+                        for (int a = 0; a < 2; ++a) {
+                            const int off[AMREX_SPACEDIM] = {a, b, c};
+                            int idx[AMREX_SPACEDIM];
+                            amrex::Real wt = 1.0_rt;
+                            for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+                                idx[d] = i0[d] + off[d];
+                                if (is_periodic[d] == 0) {
+                                    idx[d] = amrex::max(
+                                        dlo[d], amrex::min(dhi[d], idx[d]));
                                 }
-                                for (int n = 0; n < AMREX_SPACEDIM; ++n) {
-                                    um[n] +=
-                                        wt * u(idx[0], idx[1], idx[2], n);
-                                }
+                                wt *=
+                                    (off[d] == 1) ? fr[d] : (1.0_rt - fr[d]);
+                            }
+                            for (int n = 0; n < AMREX_SPACEDIM; ++n) {
+                                um[n] += wt * u(idx[0], idx[1], idx[2], n);
                             }
                         }
                     }
-                    const amrex::Real scale = rho_n_arrs[nbx](i, j, k) /
-                                              (dt * rho_h_arrs[nbx](i, j, k));
-                    for (int n = 0; n < AMREX_SPACEDIM; ++n) {
-                        f(i, j, k, n) = (-um[n] - u(i, j, k, n)) * scale;
-                    }
-                });
-            }
-            amrex::Gpu::streamSynchronize();
-            apply_increment();
+                }
+                const amrex::Real scale = rho_n_arrs[nbx](i, j, k) /
+                                          (dt * rho_h_arrs[nbx](i, j, k));
+                for (int n = 0; n < AMREX_SPACEDIM; ++n) {
+                    f(i, j, k, n) = (-um[n] - u(i, j, k, n)) * scale;
+                }
+            });
         }
+        amrex::Gpu::streamSynchronize();
+        apply_increment(lev);
+    };
 
-        ut.FillBoundary(geom.periodicity());
-        fsp.setVal(0.0_rt);
+    // Interpolate the preliminary velocity of level lev to its markers and
+    // spread the direct force back to the grid
+    auto marker_forcing = [&](const int lev) {
+        const auto& geom = mesh.Geom(lev);
+        const auto& dx = geom.CellSizeArray();
+        const auto& prob_lo = geom.ProbLoArray();
+        const amrex::Real hvol_inv = 1.0_rt / (dx[0] * dx[1] * dx[2]);
+        auto& u_lev = (*ut)(lev);
 
-        for (amrex::MFIter mfi(ut); mfi.isValid(); ++mfi) {
-            const auto& markers = m_markers[mfi.LocalIndex()];
+        fill_ut(lev);
+        fsp[lev].setVal(0.0_rt);
+        for (amrex::MFIter mfi(u_lev); mfi.isValid(); ++mfi) {
+            const auto& markers = m_levels[lev].markers[mfi.LocalIndex()];
             const int nm = static_cast<int>(markers.size());
             if (nm == 0) {
                 continue;
             }
             const Marker* mptr = markers.data();
-            const auto& u = ut.const_array(mfi);
-            const auto& f = fsp.array(mfi);
+            const auto& u = u_lev.const_array(mfi);
+            const auto& f = fsp[lev].array(mfi);
             amrex::ParallelFor(nm, [=] AMREX_GPU_DEVICE(int m) {
                 const Marker& mk = mptr[m];
                 amrex::Real w[AMREX_SPACEDIM][stencil_width];
@@ -792,14 +933,40 @@ void UhlmannForcing::compute_force(amrex::MultiFab& src_term)
             });
         }
         amrex::Gpu::streamSynchronize();
-        fsp.SumBoundary(geom.periodicity());
-        apply_increment();
+        // Spread contributions in ghost cells outside the level's grids are
+        // dropped; keep the surface away from coarse-fine boundaries
+        fsp[lev].SumBoundary(geom.periodicity());
+        apply_increment(lev);
+    };
+
+    // Levels are forced coarse to fine so the fine ghost cells see the
+    // forced coarse velocity
+    for (int iter = 0; iter < m_iterations; ++iter) {
+        if (reflect) {
+            for (int lev = 0; lev < nlevels; ++lev) {
+                reflection_forcing(lev);
+            }
+        }
+        for (int lev = 0; lev < nlevels; ++lev) {
+            marker_forcing(lev);
+        }
+    }
+
+    // Covered cells take the average of the finer level's force, consistent
+    // with the averaged-down velocity
+    for (int lev = nlevels - 1; lev > 0; --lev) {
+        amrex::average_down(
+            ftot[lev], ftot[lev - 1], 0, AMREX_SPACEDIM,
+            mesh.refRatio(lev - 1));
     }
 
     // The force goes to the solver unmodified, so the discrete steady state
     // satisfies div(mu grad u) + rho (f + F) = 0 independently of dt
-    amrex::MultiFab::Copy(m_force, ftot, 0, 0, AMREX_SPACEDIM, 0);
-    amrex::MultiFab::Add(src_term, ftot, 0, 0, AMREX_SPACEDIM, 0);
+    for (int lev = 0; lev < nlevels; ++lev) {
+        amrex::MultiFab::Copy(
+            m_levels[lev].force, ftot[lev], 0, 0, AMREX_SPACEDIM, 0);
+        amrex::MultiFab::Add(src_term(lev), ftot[lev], 0, 0, AMREX_SPACEDIM, 0);
+    }
 }
 
 } // namespace kynema_sgf::pde::icns::uhlmann
