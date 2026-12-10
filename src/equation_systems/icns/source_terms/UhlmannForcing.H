@@ -35,9 +35,16 @@ enum class KernelType : int { Roma3 = 0, Peskin4 = 1 };
 /* Velocity imposed in the solid shell next to the surface:
  * None leaves the shell to the marker forcing, OddReflection drives each
  * shell cell to the negative of the velocity at its mirror point so the
- * extended field is smooth across a no-slip wall.
+ * extended field is smooth across a no-slip wall, SlipReflection keeps the
+ * tangential velocity of the mirror point and reverses its normal component.
  */
-enum class SolidExtension : int { None = 0, OddReflection = 1 };
+enum class SolidExtension : int { None = 0, OddReflection = 1, SlipReflection = 2 };
+
+/* None imposes the full no-slip velocity at the markers. LogLaw imposes only
+ * the normal velocity at the markers and applies the wall shear stress of the
+ * log law, sampled at a fixed height above the surface.
+ */
+enum class WallModel : int { None = 0, LogLaw = 1 };
 
 /* Roma et al. (1999) 3-point kernel, r = (x - X) / h */
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE amrex::Real roma3(amrex::Real r)
@@ -100,11 +107,17 @@ AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE int kernel_weights(
     return i0;
 }
 
-/* Lagrangian marker: position and associated volume (Uhlmann's Delta V) */
+/* Lagrangian marker: position, associated volume (Uhlmann's Delta V), unit
+ * normal pointing into the fluid, log-law roughness length, and the lower
+ * cell index of the crossing used to look up the roughness field.
+ */
 struct Marker
 {
     amrex::Real pos[AMREX_SPACEDIM];
     amrex::Real dv;
+    amrex::Real nrm[AMREX_SPACEDIM];
+    amrex::Real z0;
+    int iv[AMREX_SPACEDIM];
 };
 
 /* Find markers owned by the valid box bx.
@@ -129,6 +142,8 @@ struct Reflection
 {
     int iv[AMREX_SPACEDIM];
     amrex::Real pos[AMREX_SPACEDIM];
+    // Unit normal of the surface at the shell cell, pointing into the fluid
+    amrex::Real nrm[AMREX_SPACEDIM];
 };
 
 /* Find solid cells of bx within band * h_n of the surface (the cells not in
@@ -187,10 +202,14 @@ private:
         amrex::iMultiFab interior;
         amrex::MultiFab force;
         amrex::MultiFab force_prev;
+        // Wall shear stress acceleration of the log-law model (not accumulated)
+        amrex::MultiFab wall;
         amrex::Vector<amrex::Gpu::DeviceVector<Marker>> markers;
         amrex::Vector<amrex::Gpu::DeviceVector<Reflection>> reflections;
         // Ghost cells of the preliminary velocity needed by the mirror points
         amrex::IntVect reflect_ng{0};
+        // Ghost cells of the preliminary velocity needed by the wall probe
+        amrex::IntVect probe_ng{0};
     };
 
     void check_inputs() const;
@@ -215,6 +234,13 @@ private:
     bool m_accumulate{true};
     amrex::Real m_band{2.0_rt};
     SolidExtension m_extension{SolidExtension::None};
+    WallModel m_wall{WallModel::None};
+    // Height above the surface where the log law is evaluated [m]
+    amrex::Real m_wall_height{0.0_rt};
+    // Uniform roughness length [m], used when there is no terrainz0 field
+    amrex::Real m_z0{0.0_rt};
+    // von Karman constant from ABL.kappa
+    amrex::Real m_kappa{0.41_rt};
     // Diffusion number threshold for the warning; 0 disables the check
     amrex::Real m_diff_number_warn{0.0_rt};
     int m_diff_type{0};
