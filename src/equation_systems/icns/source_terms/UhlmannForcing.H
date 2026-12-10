@@ -107,7 +107,38 @@ AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE int kernel_weights(
     return i0;
 }
 
-/* Lagrangian marker: position, associated volume (Uhlmann's Delta V), unit
+/* Slip-reflection velocity of a solid shell cell: the tangential part of the
+ * mirror-point velocity um is kept and its normal part is reversed.
+ */
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE void slip_target(
+    const amrex::Real* um, const amrex::Real* nrm, amrex::Real* target)
+{
+    amrex::Real un = 0.0_rt;
+    for (int n = 0; n < AMREX_SPACEDIM; ++n) {
+        un += um[n] * nrm[n];
+    }
+    for (int n = 0; n < AMREX_SPACEDIM; ++n) {
+        target[n] = um[n] - (2.0_rt * un * nrm[n]);
+    }
+}
+
+/* Log-law coefficient of the wall acceleration coef * u_t, with
+ * coef = -(kappa / ln(h / z0))^2 |u_t|. The friction velocity is
+ * u_tau = kappa |u_t| / ln(h / z0), so the wall stress over density is
+ * u_tau^2 and the acceleration opposes u_t with magnitude u_tau^2.
+ */
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE amrex::Real log_law_coef(
+    const amrex::Real umag,
+    const amrex::Real kappa,
+    const amrex::Real h,
+    const amrex::Real z0)
+{
+    const amrex::Real inv_log = kappa / std::log(h / z0);
+    return -(inv_log * inv_log) * umag;
+}
+
+/* Lagrangian marker: position, associated volume (Uhlmann's Delta V), surface
+ * area ds = dv / h_d of the patch crossed along direction d, unit
  * normal pointing into the fluid, log-law roughness length, and the lower
  * cell index of the crossing used to look up the roughness field.
  */
@@ -115,6 +146,7 @@ struct Marker
 {
     amrex::Real pos[AMREX_SPACEDIM];
     amrex::Real dv;
+    amrex::Real ds;
     amrex::Real nrm[AMREX_SPACEDIM];
     amrex::Real z0;
     int iv[AMREX_SPACEDIM];

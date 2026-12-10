@@ -150,6 +150,7 @@ void find_markers(
             mk.pos[d] += t * dx[d];
             // Surface area per marker is prod_{e!=d} h_e / |n_d|
             mk.dv = cell_vol * nmag / std::abs(n[d]);
+            mk.ds = mk.dv / dx[d];
             markers.push_back(mk);
         }
     }
@@ -906,11 +907,12 @@ void UhlmannForcing::compute_force()
                     umag2 += utan[n] * utan[n];
                 }
 
-                // Wall acceleration per unit area dv, opposing u_t. The
-                // spread uses hvol_inv as for the direct force.
-                const amrex::Real inv_log = kappa / std::log(h / mk.z0);
-                const amrex::Real coef = -(inv_log * inv_log) *
-                                         std::sqrt(umag2) * mk.dv * hvol_inv;
+                // Wall acceleration of the patch of area ds, opposing u_t.
+                // The spread uses hvol_inv as for the direct force, so the
+                // grid integral is the wall stress times the patch area.
+                const amrex::Real coef =
+                    log_law_coef(std::sqrt(umag2), kappa, h, mk.z0) * mk.ds *
+                    hvol_inv;
 
                 amrex::Real w[AMREX_SPACEDIM][stencil_width];
                 int i0[AMREX_SPACEDIM];
@@ -1098,13 +1100,7 @@ void UhlmannForcing::compute_force()
                 // keeps the tangential part of u_m and flips its normal part.
                 amrex::Real target[AMREX_SPACEDIM];
                 if (slip) {
-                    amrex::Real un = 0.0_rt;
-                    for (int n = 0; n < AMREX_SPACEDIM; ++n) {
-                        un += um[n] * rf.nrm[n];
-                    }
-                    for (int n = 0; n < AMREX_SPACEDIM; ++n) {
-                        target[n] = um[n] - (2.0_rt * un * rf.nrm[n]);
-                    }
+                    slip_target(um, rf.nrm, target);
                 } else {
                     for (int n = 0; n < AMREX_SPACEDIM; ++n) {
                         target[n] = -um[n];
