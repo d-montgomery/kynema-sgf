@@ -152,6 +152,53 @@ struct Marker
     int iv[AMREX_SPACEDIM];
 };
 
+/* Weights for spreading the wall shear stress of marker mk: the kernel
+ * weights of the stencil cells whose centers lie on the fluid side of the
+ * surface, renormalized to sum to one. Solid-side cells are excluded because
+ * the solid extension resets their velocity, which would cancel the part of
+ * the stress spread there. Returns the first stencil cell per direction in
+ * i0 and the weights in wt[c][b][a] (z, y, x order).
+ */
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE void fluid_side_weights(
+    const KernelType ktype,
+    const Marker& mk,
+    const amrex::GpuArray<amrex::Real, AMREX_SPACEDIM>& prob_lo,
+    const amrex::GpuArray<amrex::Real, AMREX_SPACEDIM>& dx,
+    amrex::Real wt[stencil_width][stencil_width][stencil_width],
+    int* i0)
+{
+    amrex::Real w[AMREX_SPACEDIM][stencil_width];
+    for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+        i0[d] = kernel_weights(ktype, mk.pos[d], prob_lo[d], dx[d], w[d]);
+    }
+    amrex::Real wsum = 0.0_rt;
+    for (int c = 0; c < stencil_width; ++c) {
+        for (int b = 0; b < stencil_width; ++b) {
+            for (int a = 0; a < stencil_width; ++a) {
+                const int off[AMREX_SPACEDIM] = {a, b, c};
+                amrex::Real dist = 0.0_rt;
+                for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+                    const amrex::Real xc =
+                        prob_lo[d] + ((i0[d] + off[d] + 0.5_rt) * dx[d]);
+                    dist += (xc - mk.pos[d]) * mk.nrm[d];
+                }
+                const amrex::Real wc =
+                    (dist > 0.0_rt) ? w[0][a] * w[1][b] * w[2][c] : 0.0_rt;
+                wt[c][b][a] = wc;
+                wsum += wc;
+            }
+        }
+    }
+    const amrex::Real scale = (wsum > 0.0_rt) ? 1.0_rt / wsum : 0.0_rt;
+    for (int c = 0; c < stencil_width; ++c) {
+        for (int b = 0; b < stencil_width; ++b) {
+            for (int a = 0; a < stencil_width; ++a) {
+                wt[c][b][a] *= scale;
+            }
+        }
+    }
+}
+
 /* Find markers owned by the valid box bx.
  *
  * A marker is placed at each sign change of phi between the cell centers of

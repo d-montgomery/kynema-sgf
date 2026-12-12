@@ -843,9 +843,9 @@ void UhlmannForcing::compute_force()
     // Log-law wall shear stress from the explicit preliminary velocity,
     // sampled at height h above each marker. With tau_w / rho = u_tau^2 and
     // u_tau = kappa |u_t| / ln(h / z0), the wall acceleration is
-    // -(kappa / ln(h / z0))^2 |u_t| u_t, spread to the grid like the direct
-    // force. It is stored apart from the direct force: it is not accumulated
-    // and does not enter the force that the markers impose.
+    // -(kappa / ln(h / z0))^2 |u_t| u_t, spread to the fluid-side cells of
+    // the kernel stencil. It is stored apart from the direct force: it is not
+    // accumulated and does not enter the force that the markers impose.
     auto wall_shear = [&](const int lev) {
         const auto& geom = mesh.Geom(lev);
         const auto& dx = geom.CellSizeArray();
@@ -914,16 +914,15 @@ void UhlmannForcing::compute_force()
                     log_law_coef(std::sqrt(umag2), kappa, h, mk.z0) * mk.ds *
                     hvol_inv;
 
-                amrex::Real w[AMREX_SPACEDIM][stencil_width];
+                // Spread to fluid-side cells only: the solid extension would
+                // overwrite the share spread into the solid shell
+                amrex::Real w[stencil_width][stencil_width][stencil_width];
                 int i0[AMREX_SPACEDIM];
-                for (int d = 0; d < AMREX_SPACEDIM; ++d) {
-                    i0[d] = kernel_weights(
-                        ktype, mk.pos[d], prob_lo[d], dx[d], w[d]);
-                }
+                fluid_side_weights(ktype, mk, prob_lo, dx, w, i0);
                 for (int c = 0; c < stencil_width; ++c) {
                     for (int b = 0; b < stencil_width; ++b) {
                         for (int a = 0; a < stencil_width; ++a) {
-                            const amrex::Real wt = w[0][a] * w[1][b] * w[2][c];
+                            const amrex::Real wt = w[c][b][a];
                             if (wt <= 0.0_rt) {
                                 continue;
                             }

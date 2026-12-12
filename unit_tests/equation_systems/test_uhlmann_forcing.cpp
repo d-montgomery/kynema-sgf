@@ -318,4 +318,94 @@ TEST(UhlmannForcing, log_law_stress_integral_slanted_wall)
     EXPECT_NEAR(force, ustar * ustar * area, 1.0e-10_rt);
 }
 
+namespace {
+
+// Check that the wall-stress weights of every marker sum to one and vanish
+// in cells whose centers lie on the solid side of the surface
+void check_fluid_side_weights(
+    const amrex::Vector<uh::Marker>& markers,
+    const amrex::GpuArray<amrex::Real, AMREX_SPACEDIM>& dx)
+{
+    const amrex::GpuArray<amrex::Real, AMREX_SPACEDIM> prob_lo = {
+        0.0_rt, 0.0_rt, 0.0_rt};
+    for (const auto& mk : markers) {
+        amrex::Real wt[uh::stencil_width][uh::stencil_width]
+                      [uh::stencil_width];
+        int i0[AMREX_SPACEDIM];
+        uh::fluid_side_weights(
+            uh::KernelType::Roma3, mk, prob_lo, dx, wt, i0);
+        amrex::Real wsum = 0.0_rt;
+        for (int c = 0; c < uh::stencil_width; ++c) {
+            for (int b = 0; b < uh::stencil_width; ++b) {
+                for (int a = 0; a < uh::stencil_width; ++a) {
+                    const int off[AMREX_SPACEDIM] = {a, b, c};
+                    amrex::Real dist = 0.0_rt;
+                    for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+                        dist += (((i0[d] + off[d] + 0.5_rt) * dx[d]) -
+                                 mk.pos[d]) *
+                                mk.nrm[d];
+                    }
+                    if (dist <= 0.0_rt) {
+                        EXPECT_EQ(wt[c][b][a], 0.0_rt);
+                    }
+                    wsum += wt[c][b][a];
+                }
+            }
+        }
+        EXPECT_NEAR(wsum, 1.0_rt, 1.0e-12_rt);
+    }
+}
+
+} // namespace
+
+TEST(UhlmannForcing, wall_stress_fluid_side_flat_wall)
+{
+    const int ncell = 16;
+    const amrex::GpuArray<amrex::Real, AMREX_SPACEDIM> dx = {
+        1.0_rt, 0.5_rt, 0.25_rt};
+    // Wall on a cell face: the full stress goes to the first fluid layer
+    const auto face = planar_markers(
+        {0.0_rt, 0.0_rt, 1.0_rt}, 1.25_rt, ncell, dx, {1, 1, 0});
+    ASSERT_FALSE(face.empty());
+    check_fluid_side_weights(face, dx);
+    const amrex::GpuArray<amrex::Real, AMREX_SPACEDIM> prob_lo = {
+        0.0_rt, 0.0_rt, 0.0_rt};
+    for (const auto& mk : face) {
+        amrex::Real wt[uh::stencil_width][uh::stencil_width]
+                      [uh::stencil_width];
+        int i0[AMREX_SPACEDIM];
+        uh::fluid_side_weights(
+            uh::KernelType::Roma3, mk, prob_lo, dx, wt, i0);
+        for (int c = 0; c < uh::stencil_width; ++c) {
+            const amrex::Real zc = (i0[2] + c + 0.5_rt) * dx[2];
+            amrex::Real layer = 0.0_rt;
+            for (int b = 0; b < uh::stencil_width; ++b) {
+                for (int a = 0; a < uh::stencil_width; ++a) {
+                    layer += wt[c][b][a];
+                }
+            }
+            const bool first = std::abs(zc - (1.25_rt + 0.5_rt * dx[2])) <
+                               1.0e-12_rt;
+            EXPECT_NEAR(layer, first ? 1.0_rt : 0.0_rt, 1.0e-12_rt);
+        }
+    }
+    // Wall between cell faces
+    check_fluid_side_weights(
+        planar_markers(
+            {0.0_rt, 0.0_rt, 1.0_rt}, 1.3_rt, ncell, dx, {1, 1, 0}),
+        dx);
+}
+
+TEST(UhlmannForcing, wall_stress_fluid_side_slanted_wall)
+{
+    const int ncell = 32;
+    const amrex::GpuArray<amrex::Real, AMREX_SPACEDIM> dx = {
+        1.0_rt, 1.0_rt, 1.0_rt};
+    const amrex::Real s = 1.0_rt / std::sqrt(2.0_rt);
+    const auto markers =
+        planar_markers({-s, 0.0_rt, s}, 7.3_rt, ncell, dx, {0, 1, 0});
+    ASSERT_FALSE(markers.empty());
+    check_fluid_side_weights(markers, dx);
+}
+
 } // namespace kynema_sgf_tests
