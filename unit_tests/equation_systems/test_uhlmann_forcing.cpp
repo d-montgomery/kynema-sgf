@@ -186,21 +186,31 @@ TEST(UhlmannForcing, reflections_slanted_wall)
     ASSERT_GT(expected, 0);
     EXPECT_EQ(static_cast<int>(refl.size()), expected);
 
+    const amrex::Real min_height = uh::min_image_height * std::sqrt(2.0_rt);
+    int clipped = 0;
     for (const auto& rf : refl) {
         const amrex::Real xs = rf.iv[0] + 0.5_rt;
         const amrex::Real ys = rf.iv[1] + 0.5_rt;
         const amrex::Real zs = rf.iv[2] + 0.5_rt;
         const amrex::Real ps = plane(xs, ys, zs);
         EXPECT_LT(ps, 0.0_rt);
-        // Mirror point is on the fluid side at the same distance, and the
-        // midpoint lies on the wall
-        EXPECT_NEAR(plane(rf.pos[0], rf.pos[1], rf.pos[2]), -ps, 1.0e-12_rt);
+        // Image point is on the fluid side along the normal, at the mirror
+        // distance unless that is below the minimum height
+        const amrex::Real height = std::max(-ps, min_height);
         EXPECT_NEAR(
-            plane(
-                0.5_rt * (xs + rf.pos[0]), 0.5_rt * (ys + rf.pos[1]),
-                0.5_rt * (zs + rf.pos[2])),
-            0.0_rt, 1.0e-12_rt);
+            plane(rf.pos[0], rf.pos[1], rf.pos[2]), height, 1.0e-12_rt);
+        const amrex::Real d[AMREX_SPACEDIM] = {
+            rf.pos[0] - xs, rf.pos[1] - ys, rf.pos[2] - zs};
+        EXPECT_NEAR((d[0] * nrm[2]) - (d[2] * nrm[0]), 0.0_rt, 1.0e-12_rt);
+        EXPECT_NEAR(d[1], 0.0_rt, 1.0e-12_rt);
+        EXPECT_NEAR(rf.ratio, -ps / height, 1.0e-12_rt);
+        EXPECT_LE(rf.ratio, 1.0_rt);
+        if (-ps < min_height) {
+            ++clipped;
+        }
     }
+    // The wall offset c = 0.3 puts some shell cell centers close to the wall
+    EXPECT_GT(clipped, 0);
 }
 
 // Integrated log-law wall force sum_m coef * U t_m * ds_m for a uniform
@@ -251,6 +261,14 @@ TEST(UhlmannForcing, slip_mirror_parity)
     for (int n = 0; n < AMREX_SPACEDIM; ++n) {
         EXPECT_NEAR(back[n], um[n], 1.0e-12_rt);
     }
+
+    // Clipped image point: tangential part kept, normal part reversed and
+    // scaled by the depth ratio
+    const amrex::Real ratio = 0.2_rt;
+    uh::slip_target(um, nrm, tgt, ratio);
+    EXPECT_NEAR(dot(tgt, tan_xz), dot(um, tan_xz), 1.0e-12_rt);
+    EXPECT_NEAR(dot(tgt, tan_y), dot(um, tan_y), 1.0e-12_rt);
+    EXPECT_NEAR(dot(tgt, nrm), -ratio * dot(um, nrm), 1.0e-12_rt);
 }
 
 TEST(UhlmannForcing, log_law_recovers_u_star)

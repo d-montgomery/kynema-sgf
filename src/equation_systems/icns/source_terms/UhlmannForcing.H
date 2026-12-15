@@ -108,17 +108,22 @@ AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE int kernel_weights(
 }
 
 /* Slip-reflection velocity of a solid shell cell: the tangential part of the
- * mirror-point velocity um is kept and its normal part is reversed.
+ * image-point velocity um is kept and its normal part is reversed and scaled
+ * by ratio, the shell cell depth over the image point height (1 for a mirror
+ * point).
  */
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE void slip_target(
-    const amrex::Real* um, const amrex::Real* nrm, amrex::Real* target)
+    const amrex::Real* um,
+    const amrex::Real* nrm,
+    amrex::Real* target,
+    const amrex::Real ratio = 1.0_rt)
 {
     amrex::Real un = 0.0_rt;
     for (int n = 0; n < AMREX_SPACEDIM; ++n) {
         un += um[n] * nrm[n];
     }
     for (int n = 0; n < AMREX_SPACEDIM; ++n) {
-        target[n] = um[n] - (2.0_rt * un * nrm[n]);
+        target[n] = um[n] - ((1.0_rt + ratio) * un * nrm[n]);
     }
 }
 
@@ -216,17 +221,29 @@ void find_markers(
     const amrex::Array4<const amrex::Real>& phi,
     amrex::Vector<Marker>& markers);
 
-/* Solid shell cell and the mirror point of its center across the surface */
+/* Minimum height of a reflection image point above the surface, as a fraction
+ * of the normal grid spacing h_n. A shell cell whose center is closer to the
+ * surface than this would otherwise be reflected onto itself, and the odd
+ * reflection u -> -u of that cell is unstable.
+ */
+static constexpr amrex::Real min_image_height = 0.5_rt;
+
+/* Solid shell cell and the image point of its center across the surface */
 struct Reflection
 {
     int iv[AMREX_SPACEDIM];
     amrex::Real pos[AMREX_SPACEDIM];
     // Unit normal of the surface at the shell cell, pointing into the fluid
     amrex::Real nrm[AMREX_SPACEDIM];
+    // Shell cell depth over image point height (<= 1); the reflected
+    // velocity varies linearly with the distance from the surface
+    amrex::Real ratio;
 };
 
 /* Find solid cells of bx within band * h_n of the surface (the cells not in
- * interior_mask) and their mirror points x - 2 phi grad(phi) / |grad(phi)|.
+ * interior_mask) and their image points x + (|phi| + d) n, with
+ * n = grad(phi) / |grad(phi)| and d = max(|phi|, min_image_height * h_n).
+ * d = |phi| gives the mirror point x - 2 phi n.
  * phi must be valid on bx grown by one cell.
  */
 void find_reflections(

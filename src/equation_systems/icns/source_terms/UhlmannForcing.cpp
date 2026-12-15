@@ -198,12 +198,16 @@ void find_reflections(
         if ((p < -band * hn) || (nmag < 0.5_rt)) {
             continue;
         }
+        const amrex::Real depth = -p;
+        const amrex::Real height =
+            amrex::max(depth, min_image_height * hn);
         Reflection rf{};
+        rf.ratio = depth / height;
         for (int e = 0; e < AMREX_SPACEDIM; ++e) {
             rf.iv[e] = iv[e];
             rf.nrm[e] = nrm[e];
-            rf.pos[e] =
-                prob_lo[e] + ((iv[e] + 0.5_rt) * dx[e]) - (2.0_rt * p * nrm[e]);
+            rf.pos[e] = prob_lo[e] + ((iv[e] + 0.5_rt) * dx[e]) +
+                        ((depth + height) * nrm[e]);
         }
         reflections.push_back(rf);
     }
@@ -1095,14 +1099,15 @@ void UhlmannForcing::compute_force()
                 }
                 const amrex::Real scale = rho_n_arrs[nbx](i, j, k) /
                                           (dt * rho_h_arrs[nbx](i, j, k));
-                // Odd reflection drives the shell to -u_m. Slip reflection
-                // keeps the tangential part of u_m and flips its normal part.
+                // Odd reflection drives the shell to -ratio u_m. Slip
+                // reflection keeps the tangential part of u_m and reverses
+                // and scales its normal part.
                 amrex::Real target[AMREX_SPACEDIM];
                 if (slip) {
-                    slip_target(um, rf.nrm, target);
+                    slip_target(um, rf.nrm, target, rf.ratio);
                 } else {
                     for (int n = 0; n < AMREX_SPACEDIM; ++n) {
-                        target[n] = -um[n];
+                        target[n] = -rf.ratio * um[n];
                     }
                 }
                 for (int n = 0; n < AMREX_SPACEDIM; ++n) {
