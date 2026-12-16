@@ -32,17 +32,22 @@ namespace kynema_sgf::pde::icns::uhlmann {
 
 enum class KernelType : int { Roma3 = 0, Peskin4 = 1 };
 
-/* Velocity imposed in the solid shell next to the surface:
- * None leaves the shell to the marker forcing, OddReflection drives each
- * shell cell to the negative of the velocity at its mirror point so the
- * extended field is smooth across a no-slip wall, SlipReflection keeps the
- * tangential velocity of the mirror point and reverses its normal component.
+/* Velocity imposed in the solid shell next to the surface, selected by
+ * DragForcing.uhlmann.order: None (order 1) leaves the shell to the marker
+ * forcing. OddReflection (order 2) drives the tangential velocity of each
+ * shell cell to the negative of the tangential velocity at its image point,
+ * so the extended field is smooth across a no-slip wall; the normal
+ * component is left to the markers and the projection. SlipReflection (order
+ * 2 with a wall model) keeps the tangential velocity of the image point and
+ * reverses its normal component.
  */
 enum class SolidExtension : int { None = 0, OddReflection = 1, SlipReflection = 2 };
 
-/* None imposes the full no-slip velocity at the markers. LogLaw imposes only
- * the normal velocity at the markers and applies the wall shear stress of the
- * log law, sampled at a fixed height above the surface.
+/* None imposes the full no-slip velocity at the markers. LogLaw samples the
+ * velocity at a fixed height above the surface. With order 1 the markers are
+ * moved into the fluid and impose the log-law velocity there (log_law_target).
+ * With order 2 the markers impose only the normal velocity and the wall shear
+ * stress of the log law is applied.
  */
 enum class WallModel : int { None = 0, LogLaw = 1 };
 
@@ -127,6 +132,98 @@ AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE void slip_target(
     }
 }
 
+/* No-slip (odd) reflection velocity of a solid shell cell with velocity us:
+ * the tangential part is the negative of the tangential part of the
+ * image-point velocity um scaled by ratio, and the normal part of us is kept.
+ * Negating the normal component as well would make the extended field
+ * divergent at the surface.
+ */
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE void noslip_target(
+    const amrex::Real* um,
+    const amrex::Real* us,
+    const amrex::Real* nrm,
+    amrex::Real* target,
+    const amrex::Real ratio = 1.0_rt)
+{
+    amrex::Real umn = 0.0_rt;
+    amrex::Real usn = 0.0_rt;
+    for (int n = 0; n < AMREX_SPACEDIM; ++n) {
+        umn += um[n] * nrm[n];
+        usn += us[n] * nrm[n];
+    }
+    for (int n = 0; n < AMREX_SPACEDIM; ++n) {
+        target[n] = (-ratio * (um[n] - (umn * nrm[n]))) + (usn * nrm[n]);
+    }
+}
+
+/* Grid spacing along the unit normal nrm, 1 / sqrt(sum_d (n_d / dx_d)^2) */
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE amrex::Real normal_grid_spacing(
+    const amrex::Real* nrm,
+    const amrex::GpuArray<amrex::Real, AMREX_SPACEDIM>& dx)
+{
+    amrex::Real s = 0.0_rt;
+    for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+        s += (nrm[d] / dx[d]) * (nrm[d] / dx[d]);
+    }
+    return 1.0_rt / std::sqrt(s);
+}
+
+/* Trilinear interpolation of the cell-centered vector field u at xp */
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE void probe_velocity(
+    const amrex::Array4<const amrex::Real>& u,
+    const amrex::Real* xp,
+    const amrex::GpuArray<amrex::Real, AMREX_SPACEDIM>& prob_lo,
+    const amrex::GpuArray<amrex::Real, AMREX_SPACEDIM>& dx,
+    amrex::Real* up)
+{
+    int ip[AMREX_SPACEDIM];
+    amrex::Real fp[AMREX_SPACEDIM];
+    for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+        const amrex::Real s = ((xp[d] - prob_lo[d]) / dx[d]) - 0.5_rt;
+        const amrex::Real fl = std::floor(s);
+        ip[d] = static_cast<int>(fl);
+        fp[d] = s - fl;
+    }
+    for (int n = 0; n < AMREX_SPACEDIM; ++n) {
+        up[n] = 0.0_rt;
+    }
+    for (int c = 0; c < 2; ++c) {
+        for (int b = 0; b < 2; ++b) {
+            for (int a = 0; a < 2; ++a) {
+                const amrex::Real wt = (a ? fp[0] : 1.0_rt - fp[0]) *
+                                       (b ? fp[1] : 1.0_rt - fp[1]) *
+                                       (c ? fp[2] : 1.0_rt - fp[2]);
+                for (int n = 0; n < AMREX_SPACEDIM; ++n) {
+                    up[n] += wt * u(ip[0] + a, ip[1] + b, ip[2] + c, n);
+                }
+            }
+        }
+    }
+}
+
+/* Velocity-target log-law wall model (order 1): velocity imposed at distance
+ * d from the surface given the probe velocity up at height h. The normal
+ * component is zero and the tangential part of up is scaled to height d with
+ * the log law, ln(d / z0) / ln(h / z0).
+ */
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE void log_law_target(
+    const amrex::Real* up,
+    const amrex::Real* nrm,
+    const amrex::Real d,
+    const amrex::Real h,
+    const amrex::Real z0,
+    amrex::Real* target)
+{
+    amrex::Real un = 0.0_rt;
+    for (int n = 0; n < AMREX_SPACEDIM; ++n) {
+        un += up[n] * nrm[n];
+    }
+    const amrex::Real scale = std::log(d / z0) / std::log(h / z0);
+    for (int n = 0; n < AMREX_SPACEDIM; ++n) {
+        target[n] = scale * (up[n] - (un * nrm[n]));
+    }
+}
+
 /* Log-law coefficient of the wall acceleration coef * u_t, with
  * coef = -(kappa / ln(h / z0))^2 |u_t|. The friction velocity is
  * u_tau = kappa |u_t| / ln(h / z0), so the wall stress over density is
@@ -146,11 +243,19 @@ AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE amrex::Real log_law_coef(
  * area ds = dv / h_d of the patch crossed along direction d, unit
  * normal pointing into the fluid, log-law roughness length, and the lower
  * cell index of the crossing used to look up the roughness field.
+ *
+ * The velocity is imposed at the forcing point fpos, a distance dist along
+ * the normal from pos (zero except for the order-1 log-law wall model).
+ * eps is the weight of Pinelli et al. (2010, JCP 229): spreading with
+ * eps * dv cancels a uniform velocity error at all markers in one pass.
  */
 struct Marker
 {
     amrex::Real pos[AMREX_SPACEDIM];
+    amrex::Real fpos[AMREX_SPACEDIM];
+    amrex::Real dist;
     amrex::Real dv;
+    amrex::Real eps;
     amrex::Real ds;
     amrex::Real nrm[AMREX_SPACEDIM];
     amrex::Real z0;
@@ -297,8 +402,7 @@ private:
         amrex::BoxArray fine_ba;
         amrex::iMultiFab interior;
         amrex::MultiFab force;
-        amrex::MultiFab force_prev;
-        // Wall shear stress acceleration of the log-law model (not accumulated)
+        // Wall shear stress acceleration of the order-2 log-law model
         amrex::MultiFab wall;
         amrex::Vector<amrex::Gpu::DeviceVector<Marker>> markers;
         amrex::Vector<amrex::Gpu::DeviceVector<Reflection>> reflections;
@@ -306,6 +410,8 @@ private:
         amrex::IntVect reflect_ng{0};
         // Ghost cells of the preliminary velocity needed by the wall probe
         amrex::IntVect probe_ng{0};
+        // Ghost cells needed by the kernel stencil of the forcing points
+        amrex::IntVect marker_ng{3};
     };
 
     void check_inputs() const;
@@ -315,6 +421,10 @@ private:
     void build_level(int lev, bool new_grids);
 
     void compute_signed_distance(int lev, amrex::MultiFab& phi) const;
+
+    // Solve A eps = 1 for the marker weights of level lev, with
+    // A_kl = sum_x delta(x - X_k) delta(x - X_l) dv_l h^3 at the forcing points
+    void compute_marker_weights(int lev);
 
     void compute_force();
 
@@ -326,13 +436,18 @@ private:
 
     KernelType m_kernel{KernelType::Roma3};
     std::string m_geometry{"auto"};
-    int m_iterations{1};
-    bool m_accumulate{true};
+    // 1: no solid extension; 2: reflection of the velocity into the shell
+    int m_order{1};
+    int m_iterations{2};
+    int m_verbose{0};
     amrex::Real m_band{2.0_rt};
     SolidExtension m_extension{SolidExtension::None};
     WallModel m_wall{WallModel::None};
     // Height above the surface where the log law is evaluated [m]
     amrex::Real m_wall_height{0.0_rt};
+    // Order-1 log-law model: distance of the forcing points from the
+    // surface, in normal grid spacings
+    amrex::Real m_forcing_offset{1.0_rt};
     // Uniform roughness length [m], used when there is no terrainz0 field
     amrex::Real m_z0{0.0_rt};
     // von Karman constant from ABL.kappa

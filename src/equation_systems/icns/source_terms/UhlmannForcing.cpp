@@ -148,6 +148,11 @@ void find_markers(
                 mk.iv[e] = iv[e];
             }
             mk.pos[d] += t * dx[d];
+            for (int e = 0; e < AMREX_SPACEDIM; ++e) {
+                mk.fpos[e] = mk.pos[e];
+            }
+            mk.dist = 0.0_rt;
+            mk.eps = 1.0_rt;
             // Surface area per marker is prod_{e!=d} h_e / |n_d|
             mk.dv = cell_vol * nmag / std::abs(n[d]);
             mk.ds = mk.dv / dx[d];
@@ -242,22 +247,11 @@ UhlmannForcing::UhlmannForcing(const CFDSim& sim)
     if (m_iterations < 1) {
         amrex::Abort("DragForcing.uhlmann.forcing_iterations must be >= 1");
     }
-    pp.query("accumulate_force", m_accumulate);
+    pp.query("verbose", m_verbose);
     pp.query("interior_band", m_band);
-    std::string ext = "none";
-    pp.query("solid_treatment", ext);
-    ext = amrex::toLower(ext);
-    if (ext == "none") {
-        m_extension = SolidExtension::None;
-    } else if (ext == "odd_reflection") {
-        m_extension = SolidExtension::OddReflection;
-    } else if (ext == "slip_reflection") {
-        m_extension = SolidExtension::SlipReflection;
-    } else {
-        amrex::Abort(
-            "DragForcing.uhlmann.solid_treatment must be none, "
-            "odd_reflection, or slip_reflection, not " +
-            ext);
+    pp.query("order", m_order);
+    if (m_order != 1 && m_order != 2) {
+        amrex::Abort("DragForcing.uhlmann.order must be 1 or 2");
     }
 
     std::string wm = "none";
@@ -273,20 +267,28 @@ UhlmannForcing::UhlmannForcing(const CFDSim& sim)
             wm);
     }
     pp.query("wall_model_height", m_wall_height);
+    pp.query("wall_model_forcing_offset", m_forcing_offset);
     pp.query("z0", m_z0);
     amrex::ParmParse pp_abl("ABL");
     pp_abl.query("kappa", m_kappa);
 
+    if (m_order == 1) {
+        m_extension = SolidExtension::None;
+    } else if (m_wall == WallModel::LogLaw) {
+        m_extension = SolidExtension::SlipReflection;
+    } else {
+        m_extension = SolidExtension::OddReflection;
+    }
+
     if (m_wall == WallModel::LogLaw) {
-        if (m_extension != SolidExtension::SlipReflection) {
-            amrex::Abort(
-                "DragForcing.uhlmann.wall_model = log_law requires "
-                "solid_treatment = slip_reflection");
-        }
         if (m_wall_height <= 0.0_rt) {
             amrex::Abort(
                 "DragForcing.uhlmann.wall_model_height must be > 0 for "
                 "wall_model = log_law");
+        }
+        if (m_order == 1 && m_forcing_offset <= 0.0_rt) {
+            amrex::Abort(
+                "DragForcing.uhlmann.wall_model_forcing_offset must be > 0");
         }
     }
 
@@ -307,7 +309,7 @@ UhlmannForcing::UhlmannForcing(const CFDSim& sim)
         amrex::Abort("DragForcing.ib_method = uhlmann requires Godunov");
     }
 
-    // The odd-reflection preliminary velocity uses the same theta-weighted
+    // The order-2 preliminary velocity uses the same theta-weighted
     // diffusion as the solver.
     int diffusion_type = 1;
     pp_incflo.query("diffusion_type", diffusion_type);
@@ -335,6 +337,15 @@ void UhlmannForcing::check_inputs() const
         amrex::Abort(
             "DragForcing.ib_method = uhlmann does not support mesh mapping");
     }
+    const std::string ext =
+        (m_extension == SolidExtension::None)
+            ? "none"
+            : ((m_extension == SolidExtension::OddReflection)
+                   ? "odd reflection"
+                   : "slip reflection");
+    amrex::Print() << "DragForcing (uhlmann): order " << m_order
+                   << ", solid extension " << ext
+                   << ", forcing_iterations = " << m_iterations << "\n";
     if (m_wall == WallModel::LogLaw) {
         const bool z0_field = m_sim.repo().field_exists("terrainz0");
         if (!z0_field && m_z0 <= 0.0_rt) {
@@ -343,9 +354,16 @@ void UhlmannForcing::check_inputs() const
                 "when no terrainz0 field exists");
         }
         amrex::Print()
-            << "DragForcing (uhlmann): log-law wall model, kappa = "
-            << m_kappa << ", wall_model_height = " << m_wall_height
-            << " m, z0 = "
+            << "DragForcing (uhlmann): log-law wall model ("
+            << ((m_order == 1) ? "velocity target" : "wall stress")
+            << "), kappa = " << m_kappa
+            << ", wall_model_height = " << m_wall_height << " m";
+        if (m_order == 1) {
+            amrex::Print() << ", wall_model_forcing_offset = "
+                           << m_forcing_offset;
+        }
+        amrex::Print()
+            << ", z0 = "
             << (z0_field ? std::string("terrainz0 field")
                          : std::to_string(m_z0) + " m")
             << "\n";
@@ -475,9 +493,7 @@ void UhlmannForcing::build_level(const int lev, const bool new_grids)
     ld.interior.define(ld.ba, ld.dm, 1, 0);
     if (new_grids) {
         ld.force.define(ld.ba, ld.dm, AMREX_SPACEDIM, 0);
-        ld.force_prev.define(ld.ba, ld.dm, AMREX_SPACEDIM, 0);
         ld.force.setVal(0.0_rt);
-        ld.force_prev.setVal(0.0_rt);
         ld.wall.define(ld.ba, ld.dm, AMREX_SPACEDIM, 0);
         ld.wall.setVal(0.0_rt);
         m_force_step = -1;
@@ -488,7 +504,10 @@ void UhlmannForcing::build_level(const int lev, const bool new_grids)
     ld.reflections.resize(phi.local_size());
     const bool reflect = (m_extension != SolidExtension::None);
     const bool log_law = (m_wall == WallModel::LogLaw);
+    // Order-1 wall model: forcing points moved into the fluid
+    const bool wm_target = log_law && (m_order == 1);
     int reflect_ng[AMREX_SPACEDIM] = {0};
+    int marker_ng[AMREX_SPACEDIM] = {AMREX_D_DECL(3, 3, 3)};
 
     // Roughness field of the terrain geometry; the channel geometry has none
     const bool z0_field = log_law && m_sim.repo().field_exists("terrainz0");
@@ -536,6 +555,19 @@ void UhlmannForcing::build_level(const int lev, const bool new_grids)
                     "DragForcing.uhlmann: wall_model_height must exceed the "
                     "roughness length z0 at every marker");
             }
+            mk.eps = 1.0_rt;
+            mk.dist =
+                wm_target ? m_forcing_offset * normal_grid_spacing(mk.nrm, dx)
+                          : 0.0_rt;
+            for (int e = 0; e < AMREX_SPACEDIM; ++e) {
+                mk.fpos[e] = mk.pos[e] + (mk.dist * mk.nrm[e]);
+            }
+            if (wm_target && mk.dist <= mk.z0) {
+                amrex::Abort(
+                    "DragForcing.uhlmann: the wall model forcing points "
+                    "(wall_model_forcing_offset normal grid spacings) must "
+                    "lie above the roughness length z0");
+            }
         }
         // A finer level owns the markers in the cells it covers
         hmarkers.erase(
@@ -550,6 +582,17 @@ void UhlmannForcing::build_level(const int lev, const bool new_grids)
                     return is_covered(iv);
                 }),
             hmarkers.end());
+        // The kernel stencil spans two cells beyond the cell holding the
+        // forcing point
+        for (const auto& mk : hmarkers) {
+            for (int e = 0; e < AMREX_SPACEDIM; ++e) {
+                const amrex::Real xc =
+                    prob_lo[e] + ((mk.iv[e] + 0.5_rt) * dx[e]);
+                const int off = static_cast<int>(
+                    std::ceil(std::abs(mk.fpos[e] - xc) / dx[e]));
+                marker_ng[e] = amrex::max(marker_ng[e], off + 2);
+            }
+        }
         auto& dmarkers = ld.markers[mfi.LocalIndex()];
         dmarkers.resize(hmarkers.size());
         amrex::Gpu::copy(
@@ -597,11 +640,18 @@ void UhlmannForcing::build_level(const int lev, const bool new_grids)
                    << " Lagrangian markers" << where << std::endl;
     if (log_law && nmarkers > 0) {
         const amrex::Real dxmax = amrex::max(dx[0], amrex::max(dx[1], dx[2]));
-        if (m_wall_height < 2.0_rt * dxmax) {
+        // Order 1: keep the probe outside the kernel support of the forcing
+        // point
+        const amrex::Real hmin =
+            wm_target ? (m_forcing_offset + 1.5_rt) * dxmax : 2.0_rt * dxmax;
+        if (m_wall_height < hmin) {
             amrex::Print()
                 << "WARNING: wall_model_height " << m_wall_height
-                << " m is below two grid spacings (" << 2.0_rt * dxmax
-                << " m)" << where << "\n";
+                << " m is below " << hmin << " m"
+                << (wm_target ? " ((wall_model_forcing_offset + 1.5) grid "
+                                "spacings)"
+                              : " (two grid spacings)")
+                << where << "\n";
         }
     }
     if (reflect) {
@@ -620,6 +670,10 @@ void UhlmannForcing::build_level(const int lev, const bool new_grids)
                 static_cast<int>(std::ceil(m_wall_height / dx[e])) + 2;
         }
     }
+    amrex::ParallelDescriptor::ReduceIntMax(marker_ng, AMREX_SPACEDIM);
+    ld.marker_ng = amrex::IntVect(
+        AMREX_D_DECL(marker_ng[0], marker_ng[1], marker_ng[2]));
+    compute_marker_weights(lev);
     ld.built = true;
 }
 
@@ -627,6 +681,139 @@ const amrex::iMultiFab& UhlmannForcing::interior_mask(const int lev)
 {
     ensure_geometry();
     return m_levels[lev].interior;
+}
+
+void UhlmannForcing::compute_marker_weights(const int lev)
+{
+    auto& ld = m_levels[lev];
+    long nmarkers = 0;
+    for (const auto& mv : ld.markers) {
+        nmarkers += static_cast<long>(mv.size());
+    }
+    amrex::ParallelDescriptor::ReduceLongSum(nmarkers);
+    if (nmarkers == 0) {
+        return;
+    }
+
+    const auto& geom = m_sim.mesh().Geom(lev);
+    const auto& dx = geom.CellSizeArray();
+    const auto& prob_lo = geom.ProbLoArray();
+    const amrex::Real hvol_inv = 1.0_rt / (dx[0] * dx[1] * dx[2]);
+    const auto ktype = m_kernel;
+    constexpr int max_sweeps = 50;
+    constexpr amrex::Real tol = 1.0e-3_rt;
+
+    // Multiplicative fixed-point iteration eps_k <- eps_k / (A eps)_k. Its
+    // iteration matrix I - diag(eps) A has eigenvalues in [0, 1), so it
+    // converges and keeps eps positive.
+    amrex::MultiFab g(ld.ba, ld.dm, 1, ld.marker_ng);
+    amrex::Real res = 0.0_rt;
+    amrex::Real eps_min = 0.0_rt;
+    amrex::Real eps_max = 0.0_rt;
+    int sweep = 0;
+    while (sweep < max_sweeps) {
+        ++sweep;
+        // Spread eps dv / h^3 to the grid
+        g.setVal(0.0_rt);
+        for (amrex::MFIter mfi(g); mfi.isValid(); ++mfi) {
+            const auto& markers = ld.markers[mfi.LocalIndex()];
+            const int nm = static_cast<int>(markers.size());
+            if (nm == 0) {
+                continue;
+            }
+            const Marker* mptr = markers.data();
+            const auto& ga = g.array(mfi);
+            amrex::ParallelFor(nm, [=] AMREX_GPU_DEVICE(int m) {
+                const Marker& mk = mptr[m];
+                amrex::Real w[AMREX_SPACEDIM][stencil_width];
+                int i0[AMREX_SPACEDIM];
+                for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+                    i0[d] = kernel_weights(
+                        ktype, mk.fpos[d], prob_lo[d], dx[d], w[d]);
+                }
+                const amrex::Real s = mk.eps * mk.dv * hvol_inv;
+                for (int c = 0; c < stencil_width; ++c) {
+                    for (int b = 0; b < stencil_width; ++b) {
+                        for (int a = 0; a < stencil_width; ++a) {
+                            const amrex::Real wt = w[0][a] * w[1][b] * w[2][c];
+                            if (wt <= 0.0_rt) {
+                                continue;
+                            }
+                            amrex::Gpu::Atomic::AddNoRet(
+                                &ga(i0[0] + a, i0[1] + b, i0[2] + c), wt * s);
+                        }
+                    }
+                }
+            });
+        }
+        amrex::Gpu::streamSynchronize();
+        g.SumBoundary(geom.periodicity());
+        g.setBndry(0.0_rt);
+        g.FillBoundary(geom.periodicity());
+
+        // Interpolate back to the forcing points and rescale eps
+        amrex::ReduceOps<
+            amrex::ReduceOpMax, amrex::ReduceOpMin, amrex::ReduceOpMax>
+            reduce_op;
+        amrex::ReduceData<amrex::Real, amrex::Real, amrex::Real> reduce_data(
+            reduce_op);
+        for (amrex::MFIter mfi(g); mfi.isValid(); ++mfi) {
+            auto& markers = ld.markers[mfi.LocalIndex()];
+            const int nm = static_cast<int>(markers.size());
+            if (nm == 0) {
+                continue;
+            }
+            Marker* mptr = markers.data();
+            const auto& ga = g.const_array(mfi);
+            reduce_op.eval(
+                nm, reduce_data,
+                [=] AMREX_GPU_DEVICE(int m)
+                    -> amrex::GpuTuple<amrex::Real, amrex::Real, amrex::Real> {
+                    Marker& mk = mptr[m];
+                    amrex::Real w[AMREX_SPACEDIM][stencil_width];
+                    int i0[AMREX_SPACEDIM];
+                    for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+                        i0[d] = kernel_weights(
+                            ktype, mk.fpos[d], prob_lo[d], dx[d], w[d]);
+                    }
+                    amrex::Real ae = 0.0_rt;
+                    for (int c = 0; c < stencil_width; ++c) {
+                        for (int b = 0; b < stencil_width; ++b) {
+                            for (int a = 0; a < stencil_width; ++a) {
+                                const amrex::Real wt =
+                                    w[0][a] * w[1][b] * w[2][c];
+                                if (wt <= 0.0_rt) {
+                                    continue;
+                                }
+                                ae += wt * ga(i0[0] + a, i0[1] + b, i0[2] + c);
+                            }
+                        }
+                    }
+                    const amrex::Real r = std::abs(ae - 1.0_rt);
+                    if (ae > constants::TIGHT_TOL) {
+                        mk.eps /= ae;
+                    }
+                    return {r, mk.eps, mk.eps};
+                });
+        }
+        auto rv = reduce_data.value(reduce_op);
+        res = amrex::get<0>(rv);
+        eps_min = amrex::get<1>(rv);
+        eps_max = amrex::get<2>(rv);
+        amrex::ParallelDescriptor::ReduceRealMax(res);
+        amrex::ParallelDescriptor::ReduceRealMin(eps_min);
+        amrex::ParallelDescriptor::ReduceRealMax(eps_max);
+        if (res < tol) {
+            break;
+        }
+    }
+
+    const int nlevels = static_cast<int>(m_levels.size());
+    const std::string where =
+        (nlevels > 1) ? " on level " + std::to_string(lev) : "";
+    amrex::Print() << "DragForcing (uhlmann): marker weights eps in ["
+                   << eps_min << ", " << eps_max << "], residual " << res
+                   << " after " << sweep << " sweep(s)" << where << std::endl;
 }
 
 void UhlmannForcing::operator()(
@@ -689,7 +876,7 @@ void UhlmannForcing::check_diffusion_number() const
             << "WARNING: diffusion number " << diff_number << " exceeds "
             << m_diff_number_warn << " (nu * dt * max(1/dx^2)) for "
             << "incflo.diffusion_type=" << m_diff_type
-            << " with a solid extension (solid_treatment). Use a smaller time step.\n";
+            << " with DragForcing.uhlmann.order = 2. Use a smaller time step.\n";
     }
 }
 
@@ -707,14 +894,10 @@ void UhlmannForcing::compute_force()
     auto& icns = const_cast<CFDSim&>(m_sim).pde_manager().icns();
     auto& src_term = icns.fields().src_term;
 
-    // The force from the previous time step is the starting point when
-    // accumulating. Repeated NPH calls within a step start from the same one.
+    // The force is recomputed from zero at every call, so restarts and
+    // regrids need no force history
     const int step = m_time.time_index();
     if (step != m_force_step) {
-        for (auto& ld : m_levels) {
-            amrex::MultiFab::Copy(
-                ld.force_prev, ld.force, 0, 0, AMREX_SPACEDIM, 0);
-        }
         m_force_step = step;
         if (m_diff_number_warn > 0.0_rt) {
             check_diffusion_number();
@@ -731,13 +914,12 @@ void UhlmannForcing::compute_force()
         return has_mask ? repo.get_int_field("mask_cell")(lev).const_arrays()
                         : amrex::MultiArray4<int const>();
     };
-    const amrex::Real acc = m_accumulate ? 1.0_rt : 0.0_rt;
 
-    constexpr int ng = 3;
-    int ng_ut = ng;
+    int ng_ut = 3;
     for (const auto& ld : m_levels) {
         ng_ut = amrex::max(ng_ut, ld.reflect_ng.max());
         ng_ut = amrex::max(ng_ut, ld.probe_ng.max());
+        ng_ut = amrex::max(ng_ut, ld.marker_ng.max());
     }
     // Scratch field over all levels so fine ghost cells can be interpolated
     // from the coarser level
@@ -747,8 +929,9 @@ void UhlmannForcing::compute_force()
     for (int lev = 0; lev < nlevels; ++lev) {
         const auto& ld = m_levels[lev];
         (*ut)(lev).setVal(0.0_rt);
-        fsp[lev].define(ld.ba, ld.dm, AMREX_SPACEDIM, ng);
+        fsp[lev].define(ld.ba, ld.dm, AMREX_SPACEDIM, ld.marker_ng);
         ftot[lev].define(ld.ba, ld.dm, AMREX_SPACEDIM, 0);
+        ftot[lev].setVal(0.0_rt);
     }
 
     // Preliminary velocity, same as predictor_rhs with explicit diffusion
@@ -761,9 +944,7 @@ void UhlmannForcing::compute_force()
         const auto& diff_arrs = diff(lev).const_arrays();
         const auto& mask_arrs = mask_arrays(lev);
         const auto& src_arrs = src_term(lev).const_arrays();
-        const auto& fprev_arrs = m_levels[lev].force_prev.const_arrays();
         const auto& ut_arrs = (*ut)(lev).arrays();
-        const auto& ftot_arrs = ftot[lev].arrays();
         amrex::ParallelFor(
             (*ut)(lev), amrex::IntVect(0), AMREX_SPACEDIM,
             [=] AMREX_GPU_DEVICE(int nbx, int i, int j, int k, int n) {
@@ -772,15 +953,13 @@ void UhlmannForcing::compute_force()
                              : 1.0_rt;
                 const amrex::Real rho_n = rho_n_arrs[nbx](i, j, k);
                 const amrex::Real rho_h = rho_h_arrs[nbx](i, j, k);
-                const amrex::Real f0 = acc * fprev_arrs[nbx](i, j, k, n);
                 ut_arrs[nbx](i, j, k, n) =
                     ((rho_o_arrs[nbx](i, j, k) * uo_arrs[nbx](i, j, k, n)) +
                      (msk * dt *
                       (conv_arrs[nbx](i, j, k, n) +
                        diff_arrs[nbx](i, j, k, n) +
-                       (rho_h * (src_arrs[nbx](i, j, k, n) + f0))))) /
+                       (rho_h * src_arrs[nbx](i, j, k, n))))) /
                     rho_n;
-                ftot_arrs[nbx](i, j, k, n) = f0;
             });
     }
     amrex::Gpu::streamSynchronize();
@@ -822,6 +1001,10 @@ void UhlmannForcing::compute_force()
     const bool reflect = (m_extension != SolidExtension::None);
     const bool slip = (m_extension == SolidExtension::SlipReflection);
     const bool log_law = (m_wall == WallModel::LogLaw);
+    // Order 2 applies the log-law wall stress; order 1 imposes the log-law
+    // velocity at the forcing points
+    const bool wall_stress = log_law && (m_order == 2);
+    const bool wm_target = log_law && (m_order == 1);
 
     // Add the log-law wall acceleration of level lev to the preliminary
     // velocity. Only used when the explicit predictor is selected.
@@ -848,8 +1031,8 @@ void UhlmannForcing::compute_force()
     // sampled at height h above each marker. With tau_w / rho = u_tau^2 and
     // u_tau = kappa |u_t| / ln(h / z0), the wall acceleration is
     // -(kappa / ln(h / z0))^2 |u_t| u_t, spread to the fluid-side cells of
-    // the kernel stencil. It is stored apart from the direct force: it is not
-    // accumulated and does not enter the force that the markers impose.
+    // the kernel stencil. It is stored apart from the direct force and does
+    // not enter the force that the markers impose.
     auto wall_shear = [&](const int lev) {
         const auto& geom = mesh.Geom(lev);
         const auto& dx = geom.CellSizeArray();
@@ -873,31 +1056,13 @@ void UhlmannForcing::compute_force()
             amrex::ParallelFor(nm, [=] AMREX_GPU_DEVICE(int m) {
                 const Marker& mk = mptr[m];
 
-                // Velocity at the probe point, trilinear interpolation
-                int ip[AMREX_SPACEDIM];
-                amrex::Real fp[AMREX_SPACEDIM];
+                // Velocity at the probe point
+                amrex::Real xp[AMREX_SPACEDIM];
                 for (int d = 0; d < AMREX_SPACEDIM; ++d) {
-                    const amrex::Real xp = mk.pos[d] + (h * mk.nrm[d]);
-                    const amrex::Real s = ((xp - prob_lo[d]) / dx[d]) - 0.5_rt;
-                    const amrex::Real fl = std::floor(s);
-                    ip[d] = static_cast<int>(fl);
-                    fp[d] = s - fl;
+                    xp[d] = mk.pos[d] + (h * mk.nrm[d]);
                 }
-                amrex::Real up[AMREX_SPACEDIM] = {0.0_rt};
-                for (int c = 0; c < 2; ++c) {
-                    for (int b = 0; b < 2; ++b) {
-                        for (int a = 0; a < 2; ++a) {
-                            const amrex::Real wt =
-                                (a ? fp[0] : 1.0_rt - fp[0]) *
-                                (b ? fp[1] : 1.0_rt - fp[1]) *
-                                (c ? fp[2] : 1.0_rt - fp[2]);
-                            for (int n = 0; n < AMREX_SPACEDIM; ++n) {
-                                up[n] +=
-                                    wt * u(ip[0] + a, ip[1] + b, ip[2] + c, n);
-                            }
-                        }
-                    }
-                }
+                amrex::Real up[AMREX_SPACEDIM];
+                probe_velocity(u, xp, prob_lo, dx, up);
 
                 // Tangential part of the probe velocity
                 amrex::Real un = 0.0_rt;
@@ -946,7 +1111,7 @@ void UhlmannForcing::compute_force()
             m_levels[lev].wall, fsp[lev], 0, 0, AMREX_SPACEDIM, 0);
     };
 
-    if (log_law) {
+    if (wall_stress) {
         for (int lev = 0; lev < nlevels; ++lev) {
             wall_shear(lev);
         }
@@ -964,7 +1129,6 @@ void UhlmannForcing::compute_force()
     // (rho^{n+1} - theta dt div(mu grad)) u = rhs with the solver's own
     // diffusion operator and composite multilevel linear solver, so the
     // marker interpolation sees the velocity the solver will produce. The
-    // accumulated force is part of the right-hand side, as in the solver. The
     // velocity field's new state is the solver's work array; it is saved and
     // restored around the solve.
     const bool implicit_pred = (m_theta > 0.0_rt);
@@ -991,7 +1155,6 @@ void UhlmannForcing::compute_force()
             const auto& diff_arrs = diff(lev).const_arrays();
             const auto& mask_arrs = mask_arrays(lev);
             const auto& src_arrs = src_term(lev).const_arrays();
-            const auto& fprev_arrs = m_levels[lev].force_prev.const_arrays();
             const auto& wall_arrs = m_levels[lev].wall.const_arrays();
             const auto& un_arrs = unew(lev).arrays();
             amrex::ParallelFor(
@@ -1001,14 +1164,13 @@ void UhlmannForcing::compute_force()
                         has_mask
                             ? static_cast<amrex::Real>(mask_arrs[nbx](i, j, k))
                             : 1.0_rt;
-                    const amrex::Real f0 = acc * fprev_arrs[nbx](i, j, k, n);
                     un_arrs[nbx](i, j, k, n) =
                         ((rho_o_arrs[nbx](i, j, k) * uo_arrs[nbx](i, j, k, n)) +
                          (msk * dt *
                           (conv_arrs[nbx](i, j, k, n) +
                            ((1.0_rt - theta) * diff_arrs[nbx](i, j, k, n)) +
                            (rho_h_arrs[nbx](i, j, k) *
-                            (src_arrs[nbx](i, j, k, n) + f0 +
+                            (src_arrs[nbx](i, j, k, n) +
                              wall_arrs[nbx](i, j, k, n)))))) /
                         rho_n_arrs[nbx](i, j, k);
                 });
@@ -1026,8 +1188,8 @@ void UhlmannForcing::compute_force()
         }
     }
 
-    // Direct forcing of the solid shell of level lev to the odd reflection of
-    // the preliminary velocity at the mirror points
+    // Direct forcing of the solid shell of level lev to the reflection of
+    // the preliminary velocity at the image points
     auto reflection_forcing = [&](const int lev) {
         const auto& geom = mesh.Geom(lev);
         const auto& dx = geom.CellSizeArray();
@@ -1099,19 +1261,22 @@ void UhlmannForcing::compute_force()
                 }
                 const amrex::Real scale = rho_n_arrs[nbx](i, j, k) /
                                           (dt * rho_h_arrs[nbx](i, j, k));
-                // Odd reflection drives the shell to -ratio u_m. Slip
-                // reflection keeps the tangential part of u_m and reverses
-                // and scales its normal part.
+                // Odd reflection drives the tangential shell velocity to
+                // -ratio times the tangential part of u_m. Slip reflection
+                // keeps the tangential part of u_m and reverses and scales
+                // its normal part.
+                amrex::Real us[AMREX_SPACEDIM];
+                for (int n = 0; n < AMREX_SPACEDIM; ++n) {
+                    us[n] = u(i, j, k, n);
+                }
                 amrex::Real target[AMREX_SPACEDIM];
                 if (slip) {
                     slip_target(um, rf.nrm, target, rf.ratio);
                 } else {
-                    for (int n = 0; n < AMREX_SPACEDIM; ++n) {
-                        target[n] = -rf.ratio * um[n];
-                    }
+                    noslip_target(um, us, rf.nrm, target, rf.ratio);
                 }
                 for (int n = 0; n < AMREX_SPACEDIM; ++n) {
-                    f(i, j, k, n) = (target[n] - u(i, j, k, n)) * scale;
+                    f(i, j, k, n) = (target[n] - us[n]) * scale;
                 }
             });
         }
@@ -1119,17 +1284,22 @@ void UhlmannForcing::compute_force()
         apply_increment(lev);
     };
 
-    // Interpolate the preliminary velocity of level lev to its markers and
-    // spread the direct force back to the grid
-    auto marker_forcing = [&](const int lev) {
+    // Interpolate the preliminary velocity of level lev to its forcing points
+    // and, if apply, spread the direct force back to the grid. Returns the
+    // largest velocity error at the forcing points before the correction.
+    const amrex::Real wall_height = m_wall_height;
+    auto marker_forcing = [&](const int lev, const bool apply) {
         const auto& geom = mesh.Geom(lev);
         const auto& dx = geom.CellSizeArray();
         const auto& prob_lo = geom.ProbLoArray();
         const amrex::Real hvol_inv = 1.0_rt / (dx[0] * dx[1] * dx[2]);
+        const amrex::Real h = wall_height;
         auto& u_lev = (*ut)(lev);
 
         fill_ut(lev);
         fsp[lev].setVal(0.0_rt);
+        amrex::ReduceOps<amrex::ReduceOpMax> reduce_op;
+        amrex::ReduceData<amrex::Real> reduce_data(reduce_op);
         for (amrex::MFIter mfi(u_lev); mfi.isValid(); ++mfi) {
             const auto& markers = m_levels[lev].markers[mfi.LocalIndex()];
             const int nm = static_cast<int>(markers.size());
@@ -1139,75 +1309,108 @@ void UhlmannForcing::compute_force()
             const Marker* mptr = markers.data();
             const auto& u = u_lev.const_array(mfi);
             const auto& f = fsp[lev].array(mfi);
-            amrex::ParallelFor(nm, [=] AMREX_GPU_DEVICE(int m) {
-                const Marker& mk = mptr[m];
-                amrex::Real w[AMREX_SPACEDIM][stencil_width];
-                int i0[AMREX_SPACEDIM];
-                for (int d = 0; d < AMREX_SPACEDIM; ++d) {
-                    i0[d] = kernel_weights(
-                        ktype, mk.pos[d], prob_lo[d], dx[d], w[d]);
-                }
+            reduce_op.eval(
+                nm, reduce_data,
+                [=] AMREX_GPU_DEVICE(int m) -> amrex::GpuTuple<amrex::Real> {
+                    const Marker& mk = mptr[m];
+                    amrex::Real w[AMREX_SPACEDIM][stencil_width];
+                    int i0[AMREX_SPACEDIM];
+                    for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+                        i0[d] = kernel_weights(
+                            ktype, mk.fpos[d], prob_lo[d], dx[d], w[d]);
+                    }
 
-                // Interpolate the preliminary velocity (Uhlmann Eq. 9a)
-                amrex::Real um[AMREX_SPACEDIM] = {0.0_rt};
-                for (int c = 0; c < stencil_width; ++c) {
-                    for (int b = 0; b < stencil_width; ++b) {
-                        for (int a = 0; a < stencil_width; ++a) {
-                            const amrex::Real wt = w[0][a] * w[1][b] * w[2][c];
-                            if (wt <= 0.0_rt) {
-                                continue;
-                            }
-                            for (int n = 0; n < AMREX_SPACEDIM; ++n) {
-                                um[n] +=
-                                    wt * u(i0[0] + a, i0[1] + b, i0[2] + c, n);
+                    // Interpolate the preliminary velocity (Uhlmann Eq. 9a)
+                    amrex::Real um[AMREX_SPACEDIM] = {0.0_rt};
+                    for (int c = 0; c < stencil_width; ++c) {
+                        for (int b = 0; b < stencil_width; ++b) {
+                            for (int a = 0; a < stencil_width; ++a) {
+                                const amrex::Real wt =
+                                    w[0][a] * w[1][b] * w[2][c];
+                                if (wt <= 0.0_rt) {
+                                    continue;
+                                }
+                                for (int n = 0; n < AMREX_SPACEDIM; ++n) {
+                                    um[n] += wt * u(i0[0] + a, i0[1] + b,
+                                                    i0[2] + c, n);
+                                }
                             }
                         }
                     }
-                }
 
-                // Direct force for a stationary wall (Eq. 9b) and spread
-                // (Eq. 9c) with the marker volume. With a wall model only the
-                // normal velocity is forced to zero; the wall shear comes from
-                // the model.
-                if (log_law) {
-                    amrex::Real un = 0.0_rt;
-                    for (int n = 0; n < AMREX_SPACEDIM; ++n) {
-                        un += um[n] * mk.nrm[n];
+                    // Velocity to impose: zero for a stationary no-slip
+                    // wall; the log-law velocity at the forcing point for the
+                    // order-1 wall model; the tangential part of u_m (only
+                    // the normal velocity is forced) for the order-2 model,
+                    // whose wall shear comes from the wall stress
+                    amrex::Real target[AMREX_SPACEDIM] = {0.0_rt};
+                    if (wm_target) {
+                        amrex::Real xp[AMREX_SPACEDIM];
+                        for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+                            xp[d] = mk.pos[d] + (h * mk.nrm[d]);
+                        }
+                        amrex::Real up[AMREX_SPACEDIM];
+                        probe_velocity(u, xp, prob_lo, dx, up);
+                        log_law_target(up, mk.nrm, mk.dist, h, mk.z0, target);
+                    } else if (log_law) {
+                        amrex::Real un = 0.0_rt;
+                        for (int n = 0; n < AMREX_SPACEDIM; ++n) {
+                            un += um[n] * mk.nrm[n];
+                        }
+                        for (int n = 0; n < AMREX_SPACEDIM; ++n) {
+                            target[n] = um[n] - (un * mk.nrm[n]);
+                        }
                     }
+                    amrex::Real err2 = 0.0_rt;
                     for (int n = 0; n < AMREX_SPACEDIM; ++n) {
-                        um[n] = un * mk.nrm[n];
+                        err2 += (target[n] - um[n]) * (target[n] - um[n]);
                     }
-                }
-                amrex::Real fm[AMREX_SPACEDIM];
-                for (int n = 0; n < AMREX_SPACEDIM; ++n) {
-                    fm[n] = -um[n] / dt * mk.dv * hvol_inv;
-                }
-                for (int c = 0; c < stencil_width; ++c) {
-                    for (int b = 0; b < stencil_width; ++b) {
-                        for (int a = 0; a < stencil_width; ++a) {
-                            const amrex::Real wt = w[0][a] * w[1][b] * w[2][c];
-                            if (wt <= 0.0_rt) {
-                                continue;
-                            }
-                            for (int n = 0; n < AMREX_SPACEDIM; ++n) {
-                                amrex::Gpu::Atomic::AddNoRet(
-                                    &f(i0[0] + a, i0[1] + b, i0[2] + c, n),
-                                    wt * fm[n]);
+                    if (!apply) {
+                        return {std::sqrt(err2)};
+                    }
+
+                    // Direct force (Eq. 9b) spread (Eq. 9c) with the
+                    // weighted marker volume
+                    const amrex::Real vol = mk.eps * mk.dv * hvol_inv / dt;
+                    amrex::Real fm[AMREX_SPACEDIM];
+                    for (int n = 0; n < AMREX_SPACEDIM; ++n) {
+                        fm[n] = (target[n] - um[n]) * vol;
+                    }
+                    for (int c = 0; c < stencil_width; ++c) {
+                        for (int b = 0; b < stencil_width; ++b) {
+                            for (int a = 0; a < stencil_width; ++a) {
+                                const amrex::Real wt =
+                                    w[0][a] * w[1][b] * w[2][c];
+                                if (wt <= 0.0_rt) {
+                                    continue;
+                                }
+                                for (int n = 0; n < AMREX_SPACEDIM; ++n) {
+                                    amrex::Gpu::Atomic::AddNoRet(
+                                        &f(i0[0] + a, i0[1] + b, i0[2] + c,
+                                           n),
+                                        wt * fm[n]);
+                                }
                             }
                         }
                     }
-                }
-            });
+                    return {std::sqrt(err2)};
+                });
         }
-        amrex::Gpu::streamSynchronize();
-        // Spread contributions in ghost cells outside the level's grids are
-        // dropped; keep the surface away from coarse-fine boundaries
-        fsp[lev].SumBoundary(geom.periodicity());
-        apply_increment(lev);
+        // No markers on this rank leaves the lowest value of the reduction
+        const amrex::Real err = amrex::max(
+            0.0_rt, amrex::get<0>(reduce_data.value(reduce_op)));
+        if (apply) {
+            // Spread contributions in ghost cells outside the level's grids
+            // are dropped; keep the surface away from coarse-fine boundaries
+            fsp[lev].SumBoundary(geom.periodicity());
+            apply_increment(lev);
+        }
+        return err;
     };
 
     // Levels are forced coarse to fine so the fine ghost cells see the
     // forced coarse velocity
+    amrex::Vector<amrex::Real> err_first(nlevels, 0.0_rt);
     for (int iter = 0; iter < m_iterations; ++iter) {
         if (reflect) {
             for (int lev = 0; lev < nlevels; ++lev) {
@@ -1215,7 +1418,22 @@ void UhlmannForcing::compute_force()
             }
         }
         for (int lev = 0; lev < nlevels; ++lev) {
-            marker_forcing(lev);
+            const amrex::Real err = marker_forcing(lev, true);
+            if (iter == 0) {
+                err_first[lev] = err;
+            }
+        }
+    }
+    if (m_verbose > 0) {
+        for (int lev = 0; lev < nlevels; ++lev) {
+            amrex::Real errs[2] = {err_first[lev], marker_forcing(lev, false)};
+            amrex::ParallelDescriptor::ReduceRealMax(errs, 2);
+            const amrex::Real fmax = ftot[lev].norminf(0, AMREX_SPACEDIM);
+            amrex::Print() << "DragForcing (uhlmann): level " << lev
+                           << " marker velocity error " << errs[0] << " -> "
+                           << errs[1] << " m/s after " << m_iterations
+                           << " iteration(s), max |F| = " << fmax
+                           << " m/s^2\n";
         }
     }
 
@@ -1227,8 +1445,8 @@ void UhlmannForcing::compute_force()
             mesh.refRatio(lev - 1));
     }
 
-    // The force goes to the solver unmodified, so the discrete steady state
-    // satisfies div(mu grad u) + rho (f + F) = 0 independently of dt
+    // The force is recomputed every step and not accumulated, so the forcing
+    // points carry an O(dt) error from the projection that follows
     for (int lev = 0; lev < nlevels; ++lev) {
         amrex::MultiFab::Copy(
             m_levels[lev].force, ftot[lev], 0, 0, AMREX_SPACEDIM, 0);
