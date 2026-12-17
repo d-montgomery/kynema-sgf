@@ -179,10 +179,12 @@ Section: Momentum Sources
 
    **type:** String, optional, default = stair_step
 
-   Selects the immersed boundary forcing method used by DragForcing. Currently
-   the only supported option is ``stair_step``, in which terrain is represented
-   by blanked cells and wall effects are modeled in the cells adjacent to the
-   terrain (the ``terrain_drag`` mask). Parameters specific to a method are
+   Selects the immersed boundary forcing method used by DragForcing. The
+   options are ``stair_step``, in which terrain is represented by blanked
+   cells and wall effects are modeled in the cells adjacent to the terrain
+   (the ``terrain_drag`` mask), and ``uhlmann``, the direct-forcing method of
+   Uhlmann (2005) with Lagrangian markers on the sub-cell surface (Godunov
+   only; see ``DragForcing.uhlmann.*``). Parameters specific to a method are
    specified under ``DragForcing.<ib_method>.<parameter>``, e.g.,
    ``DragForcing.stair_step.wall_model``.
 
