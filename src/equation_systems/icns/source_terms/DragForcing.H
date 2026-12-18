@@ -11,13 +11,18 @@
 #include "AMReX_REAL.H"
 
 #include <cstdint>
+#include <memory>
 
 using namespace amrex::literals;
 
 namespace kynema_sgf::pde::icns {
 
+namespace uhlmann {
+class UhlmannForcing;
+}
+
 //! Immersed boundary forcing methods available in DragForcing
-enum class IBMethod : std::uint8_t { StairStep };
+enum class IBMethod : std::uint8_t { StairStep, Uhlmann };
 
 //! Return the immersed boundary method selected by DragForcing.ib_method
 inline IBMethod drag_forcing_ib_method()
@@ -29,9 +34,12 @@ inline IBMethod drag_forcing_ib_method()
     if (method == "stair_step") {
         return IBMethod::StairStep;
     }
+    if (method == "uhlmann") {
+        return IBMethod::Uhlmann;
+    }
     amrex::Abort(
         "DragForcing: invalid ib_method '" + method +
-        "'. Valid options are: stair_step");
+        "'. Valid options are: stair_step, uhlmann");
     return IBMethod::StairStep;
 }
 
@@ -180,6 +188,9 @@ private:
     amrex::Real m_kappa{0.41_rt};
     amrex::Real m_gamma_m{5.0_rt};
     amrex::Real m_beta_m{16.0_rt};
+
+    // Uhlmann direct forcing (ib_method = uhlmann)
+    std::unique_ptr<uhlmann::UhlmannForcing> m_uhlmann;
 };
 
 } // namespace kynema_sgf::pde::icns
