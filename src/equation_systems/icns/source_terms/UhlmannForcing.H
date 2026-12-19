@@ -32,9 +32,11 @@ namespace kynema_sgf::pde::icns::uhlmann {
 
 enum class KernelType : int { Roma3 = 0, Peskin4 = 1 };
 
-/* None imposes the full no-slip velocity at the markers. LogLaw samples the
- * velocity at a fixed height above the surface, moves the forcing points into
- * the fluid, and imposes the log-law velocity there (log_law_target).
+/* None imposes the full no-slip velocity at the markers. LogLaw imposes only
+ * the no-penetration condition at the markers, applies the log-law wall stress
+ * (log_law_stress) as a force spread into the fluid, and forces the solid
+ * cells next to the surface (MirrorCell) to the tangential velocity at their
+ * mirror image, so the resolved stress across the surface vanishes.
  */
 enum class WallModel : int { None = 0, LogLaw = 1 };
 
@@ -144,35 +146,44 @@ AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE void probe_velocity(
     }
 }
 
-/* Velocity-target log-law wall model: velocity imposed at distance
- * d from the surface given the probe velocity up at height h. The normal
- * component is zero and the tangential part of up is scaled to height d with
- * the log law, ln(d / z0) / ln(h / z0).
+/* Log-law wall stress (kinematic, tau_w / rho) on the fluid given the
+ * velocity up probed at height h above the surface:
+ * tau = -u_tau^2 u_t / |u_t| with u_tau = kappa |u_t| / ln(h / z0), where u_t
+ * is the tangential part of up.
  */
-AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE void log_law_target(
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE void log_law_stress(
     const amrex::Real* up,
     const amrex::Real* nrm,
-    const amrex::Real d,
     const amrex::Real h,
     const amrex::Real z0,
-    amrex::Real* target)
+    const amrex::Real kappa,
+    amrex::Real* tau)
 {
     amrex::Real un = 0.0_rt;
     for (int n = 0; n < AMREX_SPACEDIM; ++n) {
         un += up[n] * nrm[n];
     }
-    const amrex::Real scale = std::log(d / z0) / std::log(h / z0);
+    amrex::Real ut[AMREX_SPACEDIM];
+    amrex::Real ut2 = 0.0_rt;
     for (int n = 0; n < AMREX_SPACEDIM; ++n) {
-        target[n] = scale * (up[n] - (un * nrm[n]));
+        ut[n] = up[n] - (un * nrm[n]);
+        ut2 += ut[n] * ut[n];
+    }
+    // -u_tau^2 u_t / |u_t| = -(kappa / ln(h / z0))^2 |u_t| u_t
+    const amrex::Real cl = kappa / std::log(h / z0);
+    const amrex::Real coef = -cl * cl * std::sqrt(ut2);
+    for (int n = 0; n < AMREX_SPACEDIM; ++n) {
+        tau[n] = coef * ut[n];
     }
 }
 
-/* Lagrangian marker: position, associated volume (Uhlmann's Delta V), unit
- * normal pointing into the fluid, log-law roughness length, and the lower
- * cell index of the crossing used to look up the roughness field.
+/* Lagrangian marker: position, associated volume (Uhlmann's Delta V) and
+ * surface area, unit normal pointing into the fluid, log-law roughness
+ * length, and the lower cell index of the crossing used to look up the
+ * roughness field.
  *
- * The velocity is imposed at the forcing point fpos, a distance dist along
- * the normal from pos (zero except for the log-law wall model).
+ * The velocity is imposed at pos. The log-law wall stress is spread at fpos,
+ * a distance dist along the normal from pos (fpos = pos without wall model).
  * eps is the weight of Pinelli et al. (2010, JCP 229): spreading with
  * eps * dv cancels a uniform velocity error at all markers in one pass.
  */
@@ -182,6 +193,7 @@ struct Marker
     amrex::Real fpos[AMREX_SPACEDIM];
     amrex::Real dist;
     amrex::Real dv;
+    amrex::Real da;
     amrex::Real eps;
     amrex::Real nrm[AMREX_SPACEDIM];
     amrex::Real z0;
@@ -204,6 +216,42 @@ void find_markers(
     const amrex::GpuArray<amrex::Real, AMREX_SPACEDIM>& dx,
     const amrex::Array4<const amrex::Real>& phi,
     amrex::Vector<Marker>& markers);
+
+/* Solid cell next to the surface forced by the log-law wall model: its
+ * tangential velocity is set to that at the mirror image img (even
+ * reflection) and its normal velocity to nfac times that at the image (odd
+ * reflection, linear in the distance to the surface), so the reflected field
+ * stays divergence free and has no normal velocity at the surface. Cells
+ * without a usable image (valid = 0, e.g., in thin plates) are set to zero
+ * velocity.
+ */
+struct MirrorCell
+{
+    int iv[AMREX_SPACEDIM];
+    amrex::Real img[AMREX_SPACEDIM];
+    amrex::Real nrm[AMREX_SPACEDIM];
+    amrex::Real nfac;
+    int valid;
+};
+
+/* Find the solid cells of the valid box bx within band * h_n of the surface
+ * (the cells not marked by interior_mask). The image of a cell at x is
+ * x_s + d n, with x_s = x - phi n the foot on the surface and
+ * d = max(-phi, 0.5 h_n), pushed out by 0.5 h_n if the interpolated phi at the
+ * image is not positive, and nfac = phi / d. Only the sign of phi is used at
+ * the image, so phi need not be a distance away from the surface. phi must be
+ * valid wherever an image stencil reaches; images whose stencil leaves phi or
+ * the domain are rejected.
+ */
+void find_mirror_cells(
+    const amrex::Box& bx,
+    const amrex::Box& domain,
+    const amrex::GpuArray<int, AMREX_SPACEDIM>& is_periodic,
+    const amrex::GpuArray<amrex::Real, AMREX_SPACEDIM>& prob_lo,
+    const amrex::GpuArray<amrex::Real, AMREX_SPACEDIM>& dx,
+    const amrex::Array4<const amrex::Real>& phi,
+    amrex::Real band,
+    amrex::Vector<MirrorCell>& cells);
 
 /* Mark solid cells deeper than band * h_n below the surface (1 = deep solid),
  * where h_n is the grid spacing along the local normal.
@@ -247,9 +295,15 @@ private:
         amrex::iMultiFab interior;
         amrex::MultiFab force;
         amrex::Vector<amrex::Gpu::DeviceVector<Marker>> markers;
-        // Ghost cells of the preliminary velocity needed by the wall probe
+        // Log-law wall model: solid cells next to the surface, and the fluid
+        // cells (phi > 0) that receive the wall stress
+        amrex::Vector<amrex::Gpu::DeviceVector<MirrorCell>> mirrors;
+        amrex::iMultiFab fluid;
+        // Ghost cells of the preliminary velocity needed by the wall and
+        // mirror probes
         amrex::IntVect probe_ng{0};
-        // Ghost cells needed by the kernel stencil of the forcing points
+        // Ghost cells needed by the kernel stencils of the markers and the
+        // wall stress points
         amrex::IntVect marker_ng{3};
     };
 
@@ -262,7 +316,7 @@ private:
     void compute_signed_distance(int lev, amrex::MultiFab& phi) const;
 
     // Solve A eps = 1 for the marker weights of level lev, with
-    // A_kl = sum_x delta(x - X_k) delta(x - X_l) dv_l h^3 at the forcing points
+    // A_kl = sum_x delta(x - X_k) delta(x - X_l) dv_l h^3 at the markers
     void compute_marker_weights(int lev);
 
     void compute_force();
@@ -280,9 +334,10 @@ private:
     WallModel m_wall{WallModel::None};
     // Height above the surface where the log law is evaluated [m]
     amrex::Real m_wall_height{0.0_rt};
-    // Log-law model: distance of the forcing points from the surface, in
-    // normal grid spacings
+    // Log-law model: distance from the surface where the wall stress is
+    // spread, in normal grid spacings
     amrex::Real m_forcing_offset{1.0_rt};
+    amrex::Real m_kappa{0.41_rt};
     // Uniform roughness length [m], used when there is no terrainz0 field
     amrex::Real m_z0{0.0_rt};
 
