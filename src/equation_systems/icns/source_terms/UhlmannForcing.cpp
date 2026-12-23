@@ -334,9 +334,9 @@ UhlmannForcing::UhlmannForcing(const CFDSim& sim)
                 "DragForcing.uhlmann.wall_model_height must be > 0 for "
                 "wall_model = log_law");
         }
-        if (m_forcing_offset <= 0.0_rt) {
+        if (m_forcing_offset < 0.0_rt) {
             amrex::Abort(
-                "DragForcing.uhlmann.wall_model_forcing_offset must be > 0");
+                "DragForcing.uhlmann.wall_model_forcing_offset must be >= 0");
         }
         if (m_kappa <= 0.0_rt) {
             amrex::Abort("DragForcing.uhlmann.kappa must be > 0");

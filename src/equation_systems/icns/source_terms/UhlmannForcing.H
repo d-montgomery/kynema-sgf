@@ -335,8 +335,10 @@ private:
     // Height above the surface where the log law is evaluated [m]
     amrex::Real m_wall_height{0.0_rt};
     // Log-law model: distance from the surface where the wall stress is
-    // spread, in normal grid spacings
-    amrex::Real m_forcing_offset{1.0_rt};
+    // spread, in normal grid spacings. At 0 the kernel is centered on the
+    // surface and its solid half is dropped, so on a grid-aligned wall the
+    // whole stress goes into the first fluid cell.
+    amrex::Real m_forcing_offset{0.0_rt};
     amrex::Real m_kappa{0.41_rt};
     // Uniform roughness length [m], used when there is no terrainz0 field
     amrex::Real m_z0{0.0_rt};
