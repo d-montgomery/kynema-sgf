@@ -1238,7 +1238,12 @@ void UhlmannForcing::compute_force()
 
     // Levels are forced coarse to fine so the fine ghost cells see the
     // forced coarse velocity. The wall stress goes first so the mirror cells
-    // copy the decelerated near-wall velocity.
+    // copy the decelerated near-wall velocity. The mirror cells are set
+    // before the markers so the markers see the reflected solid side: on a
+    // grid-aligned surface the interpolated normal velocity then vanishes
+    // and the markers leave the first fluid cell alone. Forcing the markers
+    // against the stale solid-side velocity instead would damp the normal
+    // velocity tendency of the first fluid cell every step.
     if (log_law) {
         for (int lev = 0; lev < nlevels; ++lev) {
             stress_forcing(lev);
@@ -1247,12 +1252,12 @@ void UhlmannForcing::compute_force()
     amrex::Vector<amrex::Real> err_first(nlevels, 0.0_rt);
     for (int iter = 0; iter < m_iterations; ++iter) {
         for (int lev = 0; lev < nlevels; ++lev) {
+            if (log_law) {
+                mirror_forcing(lev);
+            }
             const amrex::Real err = marker_forcing(lev, true);
             if (iter == 0) {
                 err_first[lev] = err;
-            }
-            if (log_law) {
-                mirror_forcing(lev);
             }
         }
     }
