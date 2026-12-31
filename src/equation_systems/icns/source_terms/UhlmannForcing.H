@@ -221,9 +221,12 @@ void find_markers(
  * tangential velocity is set to that at the mirror image img (even
  * reflection) and its normal velocity to nfac times that at the image (odd
  * reflection, linear in the distance to the surface), so the reflected field
- * stays divergence free and has no normal velocity at the surface. Cells
- * without a usable image (valid = 0, e.g., in thin plates) are set to zero
- * velocity.
+ * stays divergence free and has no normal velocity at the surface. The image
+ * velocity is interpolated from the fluid cells only: w holds the trilinear
+ * weights of the 2x2x2 stencil with lower corner lo (a + 2 b + 4 c ordering),
+ * with the solid corners dropped and the rest renormalized to sum to one.
+ * Cells without a usable image (valid = 0, e.g., in thin plates) are set to
+ * zero velocity.
  */
 struct MirrorCell
 {
@@ -231,15 +234,23 @@ struct MirrorCell
     amrex::Real img[AMREX_SPACEDIM];
     amrex::Real nrm[AMREX_SPACEDIM];
     amrex::Real nfac;
+    int lo[AMREX_SPACEDIM];
+    amrex::Real w[8];
     int valid;
 };
+
+/* Smallest fraction of the trilinear weight on fluid cells for a mirror
+ * image to be accepted
+ */
+inline constexpr amrex::Real mirror_min_fluid_weight = 0.25;
 
 /* Find the solid cells of the valid box bx within band * h_n of the surface
  * (the cells not marked by interior_mask). The image of a cell at x is
  * x_s + d n, with x_s = x - phi n the foot on the surface and
- * d = max(-phi, 0.5 h_n), pushed out by 0.5 h_n if the interpolated phi at the
- * image is not positive, and nfac = phi / d. Only the sign of phi is used at
- * the image, so phi need not be a distance away from the surface. phi must be
+ * d = max(-phi, 0.5 h_n), pushed out in steps of 0.5 h_n while less than
+ * mirror_min_fluid_weight of its trilinear weight lies on fluid cells
+ * (phi > 0), and nfac = phi / d. Only the sign of phi is used around the
+ * image, so phi need not be a distance away from the surface. phi must be
  * valid wherever an image stencil reaches; images whose stencil leaves phi or
  * the domain are rejected.
  */
@@ -340,6 +351,14 @@ private:
     // whole stress goes into the first fluid cell.
     amrex::Real m_forcing_offset{0.0_rt};
     amrex::Real m_kappa{0.41_rt};
+    // Log-law model: fraction of the mirror cell velocity correction applied
+    // each step. Below one the pressure gradient still acts on the mirror
+    // cells, so the solid pressure cannot wind up.
+    amrex::Real m_mirror_relax{1.0_rt};
+    // Log-law model: the mirror cells take the mirrored velocity minus
+    // dt gp / rho, so after the projection they hold the mirrored velocity
+    // minus the new pressure gradient and the solid pressure cannot wind up
+    bool m_mirror_pressure_free{false};
     // Uniform roughness length [m], used when there is no terrainz0 field
     amrex::Real m_z0{0.0_rt};
 

@@ -234,6 +234,11 @@ TEST(UhlmannForcing, mirror_cells_flat_wall)
         EXPECT_NEAR(mc.img[0], (mc.iv[0] + 0.5_rt) * dx[0], 1.0e-12_rt);
         EXPECT_NEAR(mc.img[1], (mc.iv[1] + 0.5_rt) * dx[1], 1.0e-12_rt);
         EXPECT_NEAR(mc.img[2], zimg, 1.0e-12_rt);
+        // The image is a cell center: all weight on that cell
+        EXPECT_EQ(mc.lo[0], mc.iv[0]);
+        EXPECT_EQ(mc.lo[1], mc.iv[1]);
+        EXPECT_EQ(mc.lo[2], 7 - mc.iv[2]);
+        EXPECT_NEAR(mc.w[0], 1.0_rt, 1.0e-12_rt);
         // Odd reflection of the normal velocity
         EXPECT_NEAR(mc.nfac, -1.0_rt, 1.0e-12_rt);
     }
@@ -251,22 +256,87 @@ TEST(UhlmannForcing, mirror_cells_slanted_wall)
     const auto cells = mirror_cells(phi, ncell, dx, {0, 1, 0}, 1.0_rt);
     ASSERT_GT(cells.size(), 0);
     const amrex::Real hn = std::sqrt(2.0_rt);
+    // Fraction of the trilinear weight at x on fluid cells
+    auto fluid_fraction = [&](const amrex::Real* x) {
+        amrex::Real fsum = 0.0_rt;
+        for (int c = 0; c < 2; ++c) {
+            for (int b = 0; b < 2; ++b) {
+                for (int a = 0; a < 2; ++a) {
+                    amrex::Real xc[3];
+                    amrex::Real wt = 1.0_rt;
+                    const int o[3] = {a, b, c};
+                    for (int d = 0; d < 3; ++d) {
+                        const amrex::Real sd = (x[d] / dx[d]) - 0.5_rt;
+                        const amrex::Real fl = std::floor(sd);
+                        xc[d] = (fl + o[d] + 0.5_rt) * dx[d];
+                        wt *= (o[d] != 0) ? (sd - fl) : (1.0_rt - (sd - fl));
+                    }
+                    if (phi(xc[0], xc[1], xc[2]) > 0.0_rt) {
+                        fsum += wt;
+                    }
+                }
+            }
+        }
+        return fsum;
+    };
+    int nvalid = 0;
     for (const auto& mc : cells) {
-        const amrex::Real p = phi(
+        const amrex::Real x[3] = {
             (mc.iv[0] + 0.5_rt) * dx[0], (mc.iv[1] + 0.5_rt) * dx[1],
-            (mc.iv[2] + 0.5_rt) * dx[2]);
+            (mc.iv[2] + 0.5_rt) * dx[2]};
+        const amrex::Real p = phi(x[0], x[1], x[2]);
         EXPECT_LE(p, 0.0_rt);
         EXPECT_GE(p, -hn - 1.0e-12_rt);
         // Images near the domain edges may be rejected; the rest reflect the
-        // cell to max(-phi, hn / 2) into the fluid
+        // cell to max(-phi, hn / 2) into the fluid, moved out in steps of
+        // hn / 2 only while less than a quarter of the trilinear weight is on
+        // fluid cells
         if (mc.valid == 0) {
             continue;
         }
+        ++nvalid;
         const amrex::Real pimg = phi(mc.img[0], mc.img[1], mc.img[2]);
-        EXPECT_NEAR(pimg, amrex::max(-p, 0.5_rt * hn), 1.0e-10_rt);
+        const amrex::Real d0 = amrex::max(-p, 0.5_rt * hn);
+        EXPECT_GE(pimg, d0 - 1.0e-10_rt);
+        const amrex::Real nstep = (pimg - d0) / (0.5_rt * hn);
+        EXPECT_NEAR(nstep, std::round(nstep), 1.0e-10_rt);
+        EXPECT_GE(
+            fluid_fraction(mc.img), uh::mirror_min_fluid_weight - 1.0e-12_rt);
+        if (std::round(nstep) > 0.5_rt) {
+            amrex::Real img0[3];
+            for (int d = 0; d < 3; ++d) {
+                img0[d] = x[d] + ((d0 - p) * mc.nrm[d]);
+            }
+            EXPECT_LT(fluid_fraction(img0), uh::mirror_min_fluid_weight);
+        }
+        // The weights sum to one and skip the solid corners
+        amrex::Real wsum = 0.0_rt;
+        for (int c = 0; c < 2; ++c) {
+            for (int b = 0; b < 2; ++b) {
+                for (int a = 0; a < 2; ++a) {
+                    const amrex::Real wt = mc.w[a + (2 * b) + (4 * c)];
+                    EXPECT_GE(wt, 0.0_rt);
+                    wsum += wt;
+                    const amrex::Real pc = phi(
+                        (mc.lo[0] + a + 0.5_rt) * dx[0],
+                        (mc.lo[1] + b + 0.5_rt) * dx[1],
+                        (mc.lo[2] + c + 0.5_rt) * dx[2]);
+                    if (pc <= 0.0_rt) {
+                        EXPECT_EQ(wt, 0.0_rt);
+                    }
+                }
+            }
+        }
+        EXPECT_NEAR(wsum, 1.0_rt, 1.0e-12_rt);
+        for (int d = 0; d < 3; ++d) {
+            EXPECT_EQ(
+                mc.lo[d],
+                static_cast<int>(std::floor((mc.img[d] / dx[d]) - 0.5_rt)));
+        }
         EXPECT_NEAR(mc.nfac, p / pimg, 1.0e-10_rt);
         EXPECT_NEAR(mc.img[1], (mc.iv[1] + 0.5_rt) * dx[1], 1.0e-12_rt);
     }
+    EXPECT_GT(nvalid, 0);
 }
 
 TEST(UhlmannForcing, mirror_cells_capped_phi)

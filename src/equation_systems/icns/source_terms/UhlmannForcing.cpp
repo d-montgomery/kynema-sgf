@@ -191,9 +191,10 @@ void find_mirror_cells(
 {
     const PhiAccessor pa{phi, domain, is_periodic};
 
-    // Trilinear phi at x; false if the stencil leaves phi or the domain
-    auto interp_phi = [&](const amrex::Real* x, amrex::Real& val) {
-        int ip[AMREX_SPACEDIM];
+    // Trilinear weights at x restricted to the fluid corners (phi > 0),
+    // renormalized to sum to one; returns the fluid fraction of the weight,
+    // or zero if the stencil leaves phi or the domain
+    auto fluid_weights = [&](const amrex::Real* x, int* ip, amrex::Real* w) {
         amrex::Real fp[AMREX_SPACEDIM];
         for (int d = 0; d < AMREX_SPACEDIM; ++d) {
             const amrex::Real s = ((x[d] - prob_lo[d]) / dx[d]) - 0.5_rt;
@@ -202,10 +203,10 @@ void find_mirror_cells(
             fp[d] = s - fl;
             if ((is_periodic[d] == 0) && ((ip[d] < domain.smallEnd(d)) ||
                                           (ip[d] + 1 > domain.bigEnd(d)))) {
-                return false;
+                return 0.0_rt;
             }
         }
-        val = 0.0_rt;
+        amrex::Real wsum = 0.0_rt;
         for (int c = 0; c < 2; ++c) {
             for (int b = 0; b < 2; ++b) {
                 for (int a = 0; a < 2; ++a) {
@@ -213,16 +214,23 @@ void find_mirror_cells(
                     const int j = ip[1] + b;
                     const int k = ip[2] + c;
                     if (!phi.contains(i, j, k)) {
-                        return false;
+                        return 0.0_rt;
                     }
                     const amrex::Real wt = (a ? fp[0] : 1.0_rt - fp[0]) *
                                            (b ? fp[1] : 1.0_rt - fp[1]) *
                                            (c ? fp[2] : 1.0_rt - fp[2]);
-                    val += wt * phi(i, j, k);
+                    const int q = a + (2 * b) + (4 * c);
+                    w[q] = (phi(i, j, k) > 0.0_rt) ? wt : 0.0_rt;
+                    wsum += w[q];
                 }
             }
         }
-        return true;
+        if (wsum > 0.0_rt) {
+            for (int q = 0; q < 8; ++q) {
+                w[q] /= wsum;
+            }
+        }
+        return wsum;
     };
 
     for (amrex::BoxIterator bit(bx); bit.ok(); ++bit) {
@@ -248,23 +256,29 @@ void find_mirror_cells(
         }
         mc.valid = 0;
         mc.nfac = 0.0_rt;
-        // Keep the image at least half a normal spacing into the fluid so it
-        // never collapses onto the cell itself, and reject images that fall
-        // back into the solid (concave corners). Away from the surface phi
-        // need not be a distance (e.g., capped by another, non-crossing
-        // surface, or the terrain's approximate distance), so only its sign
-        // is used.
+        // The image velocity is interpolated from fluid cells only, so the
+        // target never reads mirror or solid cells (that feedback, reapplied
+        // every step, grows without bound on curved surfaces). The image is
+        // moved out along the normal only while too little of its stencil is
+        // fluid. Away from the surface phi need not be a distance (e.g.,
+        // capped by another, non-crossing surface, or the terrain's
+        // approximate distance), so only its sign is used.
         const amrex::Real d0 = amrex::max(-p, 0.5_rt * hn);
-        for (int t = 0; (t < 2) && (nn > 0.5_rt); ++t) {
+        for (int t = 0; (t < 6) && (nn > 0.5_rt); ++t) {
             const amrex::Real d = d0 + (0.5_rt * t * hn);
             amrex::Real img[AMREX_SPACEDIM];
             for (int e = 0; e < AMREX_SPACEDIM; ++e) {
                 img[e] = x[e] + ((d - p) * nrm[e]);
             }
-            amrex::Real pimg = 0.0_rt;
-            if (interp_phi(img, pimg) && (pimg > 0.0_rt)) {
+            int ip[AMREX_SPACEDIM];
+            amrex::Real w[8];
+            if (fluid_weights(img, ip, w) >= mirror_min_fluid_weight) {
                 for (int e = 0; e < AMREX_SPACEDIM; ++e) {
                     mc.img[e] = img[e];
+                    mc.lo[e] = ip[e];
+                }
+                for (int q = 0; q < 8; ++q) {
+                    mc.w[q] = w[q];
                 }
                 mc.nfac = p / d;
                 mc.valid = 1;
@@ -327,6 +341,8 @@ UhlmannForcing::UhlmannForcing(const CFDSim& sim)
     pp.query("wall_model_forcing_offset", m_forcing_offset);
     pp.query("z0", m_z0);
     pp.query("kappa", m_kappa);
+    pp.query("wall_model_mirror_relaxation", m_mirror_relax);
+    pp.query("wall_model_mirror_pressure_free", m_mirror_pressure_free);
 
     if (m_wall == WallModel::LogLaw) {
         if (m_wall_height <= 0.0_rt) {
@@ -340,6 +356,11 @@ UhlmannForcing::UhlmannForcing(const CFDSim& sim)
         }
         if (m_kappa <= 0.0_rt) {
             amrex::Abort("DragForcing.uhlmann.kappa must be > 0");
+        }
+        if ((m_mirror_relax <= 0.0_rt) || (m_mirror_relax > 1.0_rt)) {
+            amrex::Abort(
+                "DragForcing.uhlmann.wall_model_mirror_relaxation must be in "
+                "(0, 1]");
         }
     }
 
@@ -386,6 +407,9 @@ void UhlmannForcing::check_inputs() const
             << ", kappa = " << m_kappa
             << ", wall_model_height = " << m_wall_height << " m"
             << ", wall_model_forcing_offset = " << m_forcing_offset
+            << ", wall_model_mirror_relaxation = " << m_mirror_relax
+            << ", wall_model_mirror_pressure_free = "
+            << (m_mirror_pressure_free ? "true" : "false")
             << ", z0 = "
             << (z0_field ? std::string("terrainz0 field")
                          : std::to_string(m_z0) + " m")
@@ -397,18 +421,7 @@ void UhlmannForcing::compute_signed_distance(
     const int lev, amrex::MultiFab& phi) const
 {
     const auto& phy_mgr = m_sim.physics_manager();
-    std::string source = m_geometry;
-    if (source == "auto") {
-        if (phy_mgr.contains("ChannelBuilder")) {
-            source = "channel_builder";
-        } else if (phy_mgr.contains("TerrainDrag")) {
-            source = "terrain";
-        } else {
-            amrex::Abort(
-                "DragForcing.ib_method = uhlmann needs ChannelBuilder or "
-                "TerrainDrag physics");
-        }
-    }
+    const std::string& source = m_geometry;
 
     phi.setVal(0.0_rt);
     if (source == "channel_builder") {
@@ -449,6 +462,18 @@ void UhlmannForcing::compute_signed_distance(
 void UhlmannForcing::ensure_geometry()
 {
     if (!m_checked) {
+        if (m_geometry == "auto") {
+            const auto& phy_mgr = m_sim.physics_manager();
+            if (phy_mgr.contains("ChannelBuilder")) {
+                m_geometry = "channel_builder";
+            } else if (phy_mgr.contains("TerrainDrag")) {
+                m_geometry = "terrain";
+            } else {
+                amrex::Abort(
+                    "DragForcing.ib_method = uhlmann needs ChannelBuilder or "
+                    "TerrainDrag physics");
+            }
+        }
         check_inputs();
         m_checked = true;
     }
@@ -511,7 +536,7 @@ void UhlmannForcing::build_level(const int lev, const bool new_grids)
     };
 
     const bool log_law = (m_wall == WallModel::LogLaw);
-    // The mirror images lie up to (2 band + 0.5) normal spacings from their
+    // The mirror images lie up to (2 band + 2.5) normal spacings from their
     // cells and the wall stress is spread wall_model_forcing_offset normal
     // spacings from the surface; a normal spacing spans up to ~1.4 cells of
     // the coarsest direction
@@ -520,7 +545,7 @@ void UhlmannForcing::build_level(const int lev, const bool new_grids)
         const amrex::Real dxmin = amrex::min(dx[0], amrex::min(dx[1], dx[2]));
         const amrex::Real dxmax = amrex::max(dx[0], amrex::max(dx[1], dx[2]));
         const amrex::Real reach = amrex::max(
-            m_band + amrex::max(m_band, 0.5_rt) + 0.5_rt, m_forcing_offset);
+            m_band + amrex::max(m_band, 0.5_rt) + 2.5_rt, m_forcing_offset);
         phi_ng = static_cast<int>(std::ceil(1.4_rt * reach * dxmax / dxmin)) + 3;
     }
     amrex::MultiFab phi(ld.ba, ld.dm, 1, phi_ng);
@@ -1184,13 +1209,21 @@ void UhlmannForcing::compute_force()
     // across the surface vanish and the wall stress is carried by
     // stress_forcing alone; the normal part is reflected oddly so the
     // reflected field is divergence free with no flow through the surface.
-    // The targets interpolate nearby velocities with |nfac| <= 1, so they are
-    // bounded.
+    // The targets interpolate fluid velocities with |nfac| <= 1, so they are
+    // bounded. A full overwrite makes the mirror velocity independent of the
+    // pressure, so the solid pressure can wind up on curved surfaces. Two
+    // remedies: apply only the fraction wall_model_mirror_relaxation of the
+    // correction per step (split over the forcing iterations), or, with
+    // wall_model_mirror_pressure_free, target the mirrored velocity minus
+    // dt gp / rho: the projection adds dt gp / rho back and subtracts the new
+    // pressure gradient, so the pressure acts on the mirror cells like on the
+    // fluid.
+    const amrex::Real relax =
+        1.0_rt - std::pow(1.0_rt - m_mirror_relax, 1.0_rt / m_iterations);
+    const bool pressure_free = m_mirror_pressure_free;
     auto mirror_forcing = [&](const int lev) {
-        const auto& geom = mesh.Geom(lev);
-        const auto& dx = geom.CellSizeArray();
-        const auto& prob_lo = geom.ProbLoArray();
         auto& u_lev = (*ut)(lev);
+        const auto& gp_lev = repo.get_field("gp")(lev);
 
         fill_ut(lev);
         fsp[lev].setVal(0.0_rt);
@@ -1207,26 +1240,48 @@ void UhlmannForcing::compute_force()
                 rho.state(FieldState::New)(lev).const_array(mfi);
             const auto& rho_h =
                 rho.state(FieldState::NPH)(lev).const_array(mfi);
+            const auto& gp = gp_lev.const_array(mfi);
             amrex::ParallelFor(nc, [=] AMREX_GPU_DEVICE(int m) {
                 const MirrorCell& mc = cptr[m];
+                const int i = mc.iv[0];
+                const int j = mc.iv[1];
+                const int k = mc.iv[2];
                 amrex::Real tgt[AMREX_SPACEDIM] = {0.0_rt};
                 if (mc.valid != 0) {
-                    amrex::Real up[AMREX_SPACEDIM];
-                    probe_velocity(u, mc.img, prob_lo, dx, up);
+                    amrex::Real up[AMREX_SPACEDIM] = {0.0_rt};
+                    for (int c = 0; c < 2; ++c) {
+                        for (int b = 0; b < 2; ++b) {
+                            for (int a = 0; a < 2; ++a) {
+                                const amrex::Real wt =
+                                    mc.w[a + (2 * b) + (4 * c)];
+                                if (wt <= 0.0_rt) {
+                                    continue;
+                                }
+                                for (int n = 0; n < AMREX_SPACEDIM; ++n) {
+                                    up[n] += wt * u(mc.lo[0] + a,
+                                                    mc.lo[1] + b,
+                                                    mc.lo[2] + c, n);
+                                }
+                            }
+                        }
+                    }
                     amrex::Real un = 0.0_rt;
                     for (int n = 0; n < AMREX_SPACEDIM; ++n) {
                         un += up[n] * mc.nrm[n];
                     }
                     for (int n = 0; n < AMREX_SPACEDIM; ++n) {
-                        tgt[n] = up[n] + ((mc.nfac - 1.0_rt) * un * mc.nrm[n]);
+                        tgt[n] =
+                            up[n] + ((mc.nfac - 1.0_rt) * un * mc.nrm[n]);
                     }
                 }
-                const int i = mc.iv[0];
-                const int j = mc.iv[1];
-                const int k = mc.iv[2];
+                if (pressure_free) {
+                    for (int n = 0; n < AMREX_SPACEDIM; ++n) {
+                        tgt[n] -= dt * gp(i, j, k, n) / rho_n(i, j, k);
+                    }
+                }
                 // Inverse of the update in apply_increment
                 const amrex::Real scale =
-                    rho_n(i, j, k) / (rho_h(i, j, k) * dt);
+                    relax * rho_n(i, j, k) / (rho_h(i, j, k) * dt);
                 for (int n = 0; n < AMREX_SPACEDIM; ++n) {
                     f(i, j, k, n) = (tgt[n] - u(i, j, k, n)) * scale;
                 }
