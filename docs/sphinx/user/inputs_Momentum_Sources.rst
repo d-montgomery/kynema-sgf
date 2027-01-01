@@ -140,15 +140,16 @@ Section: Momentum Sources
    **type:** String, optional
    
    The type of body force being used. The default is uniform_constant, which applies a single constant
-   force vector over the entire domain. Other available types are height_varying, oscillatory, and
-   uniform_constant.
+   force vector over the entire domain. Other available types are height_varying, oscillatory,
+   uniform_timetable, and bulk_velocity.
 
 .. input_param:: BodyForce.magnitude
 
    **type:** List of 3 reals, conditionally mandatory
    
    The force vector to be applied as a body force. This argument is mandatory for uniform_constant 
-   (default) and oscillatory body force types.
+   (default) and oscillatory body force types. For the bulk_velocity type it is an optional constant
+   offset (default 0 0 0) to which the controller force is added.
 
 .. input_param:: BodyForce.angular_frequency
 
@@ -175,14 +176,57 @@ Section: Momentum Sources
    expects there to be a single-line header at the beginning of the uniform timetable file; if no header exists, 
    the first line of data will be ignored.
 
+.. input_param:: BodyForce.target_bulk_velocity
+
+   **type:** Real, conditionally mandatory
+
+   Target bulk velocity for the bulk_velocity body force type. Once per time step the bulk velocity
+   :math:`U_b = \int u_d \, dV / (L_x L_y H_{ref})` is computed from the old velocity component
+   :math:`d` (``BodyForce.bulk_velocity_direction``) over the fluid
+   cells (cells with ``terrain_blank = 0`` when that field exists, otherwise all cells), and
+   component :math:`d` of the force is set to
+   :math:`f_d = f_{0,d} + g (U_{target} - U_b) / \Delta t`, where :math:`f_0` is
+   ``BodyForce.magnitude`` and :math:`g` is ``BodyForce.bulk_velocity_gain``.
+   The other components are the constant offset.
+
+.. input_param:: BodyForce.bulk_velocity_direction
+
+   **type:** Integer, optional, default = 0
+
+   Velocity component controlled by the bulk_velocity type: 0 (x) or 1 (y). The z direction is
+   not allowed because the bulk velocity is normalized by the horizontal area :math:`L_x L_y`.
+
+.. input_param:: BodyForce.bulk_velocity_gain
+
+   **type:** Real, optional, default = 1.0
+
+   Positive gain of the bulk_velocity controller. A gain of 1 removes the whole bulk velocity
+   error in one step.
+
+.. input_param:: BodyForce.bulk_velocity_reference_height
+
+   **type:** Real, optional
+
+   Reference height :math:`H_{ref}` of the bulk_velocity type. The default is the fluid volume
+   divided by :math:`L_x L_y`.
+
+.. input_param:: BodyForce.bulk_velocity_output_file
+
+   **type:** String, optional
+
+   File to which the bulk_velocity type appends the time step, time, force vector and bulk
+   velocity every step.
+
 .. input_param:: DragForcing.ib_method
 
    **type:** String, optional, default = stair_step
 
-   Selects the immersed boundary forcing method used by DragForcing. Currently
-   the only supported option is ``stair_step``, in which terrain is represented
-   by blanked cells and wall effects are modeled in the cells adjacent to the
-   terrain (the ``terrain_drag`` mask). Parameters specific to a method are
+   Selects the immersed boundary forcing method used by DragForcing. The
+   options are ``stair_step``, in which terrain is represented by blanked
+   cells and wall effects are modeled in the cells adjacent to the terrain
+   (the ``terrain_drag`` mask), and ``uhlmann``, the direct-forcing method of
+   Uhlmann (2005) with Lagrangian markers on the sub-cell surface (Godunov
+   only; see ``DragForcing.uhlmann.*``). Parameters specific to a method are
    specified under ``DragForcing.<ib_method>.<parameter>``, e.g.,
    ``DragForcing.stair_step.wall_model``.
 
@@ -266,9 +310,7 @@ Section: Momentum Sources
    **type:** Real, optional, default = 5.0
 
    This value modifies the time scale of the BC forcing component of DragForcing relative to
-   the time step size. With `TKE.source_terms = KransAxell` the same value sets the
-   near-wall TKE relaxation time, `bc_forcing_time_factor` times the time step, and
-   must be >= 1; the run aborts otherwise.
+   the time step size.
 
 .. input_param:: DragForcing.sponge_west
 
