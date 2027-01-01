@@ -203,6 +203,108 @@ TEST_F(ABLMeshTest, body_force)
     }
 }
 
+TEST_F(ABLMeshTest, body_force_bulk_velocity)
+{
+    constexpr amrex::Real tol =
+        std::numeric_limits<amrex::Real>::epsilon() * 1.0e4_rt;
+    populate_parameters();
+    {
+        amrex::ParmParse pp("BodyForce");
+        pp.add("type", std::string("bulk_velocity"));
+        amrex::Vector<amrex::Real> source_mag{{0.5_rt, 0.25_rt, 0.0_rt}};
+        pp.addarr("magnitude", source_mag);
+        pp.add("target_bulk_velocity", 12.0_rt);
+        pp.add("bulk_velocity_gain", 0.5_rt);
+    }
+    initialize_mesh();
+
+    auto& pde_mgr = sim().pde_manager();
+    pde_mgr.register_icns();
+    sim().init_physics();
+
+    auto& src_term = pde_mgr.icns().fields().src_term;
+    auto& repo = sim().repo();
+    auto& vel_old = repo.get_field("velocity", kynema_sgf::FieldState::Old);
+
+    auto& time = sim().time();
+    time.new_timestep();
+    time.set_current_cfl(2.0_rt, 0.0_rt, 0.0_rt);
+    EXPECT_NEAR(time.delta_t(), 0.1_rt, tol);
+
+    auto check_force = [&](kynema_sgf::pde::icns::BodyForce& bf,
+                           const amrex::Real ub, const amrex::Real fx) {
+        src_term.setVal(0.0_rt);
+        bf(0, kynema_sgf::FieldState::New, src_term(0));
+        EXPECT_NEAR(bf.bulk_velocity(), ub, tol);
+        EXPECT_NEAR(utils::field_min(src_term, 0), fx, tol);
+        EXPECT_NEAR(utils::field_max(src_term, 0), fx, tol);
+        EXPECT_NEAR(utils::field_max(src_term, 1), 0.25_rt, tol);
+        EXPECT_NEAR(utils::field_max(src_term, 2), 0.0_rt, tol);
+    };
+
+    // Uniform flow, no terrain: U_b = 10, f_x = 0.5 + 0.5 * (12 - 10) / 0.1
+    vel_old.setVal(amrex::Vector<amrex::Real>{10.0_rt, 0.0_rt, 0.0_rt});
+    {
+        kynema_sgf::pde::icns::BodyForce body_force(sim());
+        check_force(body_force, 10.0_rt, 10.5_rt);
+
+        // The force is computed once per time step
+        vel_old.setVal(0.0_rt);
+        check_force(body_force, 10.0_rt, 10.5_rt);
+    }
+
+    // Solid below z = 500 with a nonzero velocity that must be excluded
+    auto& blank = repo.declare_int_field("terrain_blank", 1, 0, 1);
+    const auto& geom = mesh().Geom(0);
+    const auto& dx = geom.CellSizeArray();
+    const auto& problo = geom.ProbLoArray();
+    const auto& blank_arrs = blank(0).arrays();
+    const auto& vel_arrs = vel_old(0).arrays();
+    amrex::ParallelFor(
+        blank(0), [=] AMREX_GPU_DEVICE(int nbx, int i, int j, int k) noexcept {
+            const amrex::Real z = problo[2] + ((k + 0.5_rt) * dx[2]);
+            const bool solid = z < 500.0_rt;
+            blank_arrs[nbx](i, j, k) = solid ? 1 : 0;
+            vel_arrs[nbx](i, j, k, 0) = solid ? 100.0_rt : 10.0_rt;
+        });
+    amrex::Gpu::streamSynchronize();
+    {
+        // Default reference height is the fluid height (500)
+        kynema_sgf::pde::icns::BodyForce body_force(sim());
+        check_force(body_force, 10.0_rt, 10.5_rt);
+    }
+    {
+        // U_b = 10 * 500 / 250 = 20, f_x = 0.5 + 0.5 * (12 - 20) / 0.1
+        amrex::ParmParse pp("BodyForce");
+        pp.add("bulk_velocity_reference_height", 250.0_rt);
+        kynema_sgf::pde::icns::BodyForce body_force(sim());
+        check_force(body_force, 20.0_rt, -39.5_rt);
+    }
+
+    // Control the y-component: fluid v = 4, solid v = 100 (excluded)
+    amrex::ParallelFor(
+        blank(0), [=] AMREX_GPU_DEVICE(int nbx, int i, int j, int k) noexcept {
+            vel_arrs[nbx](i, j, k, 1) =
+                (blank_arrs[nbx](i, j, k) != 0) ? 100.0_rt : 4.0_rt;
+        });
+    amrex::Gpu::streamSynchronize();
+    {
+        // U_b = 4 * 500 / 250 = 8, f_y = 0.25 + 0.5 * (12 - 8) / 0.1, f_x
+        // is the constant offset
+        amrex::ParmParse pp("BodyForce");
+        pp.add("bulk_velocity_direction", 1);
+        kynema_sgf::pde::icns::BodyForce body_force(sim());
+        src_term.setVal(0.0_rt);
+        body_force(0, kynema_sgf::FieldState::New, src_term(0));
+        EXPECT_NEAR(body_force.bulk_velocity(), 8.0_rt, tol);
+        EXPECT_NEAR(utils::field_min(src_term, 0), 0.5_rt, tol);
+        EXPECT_NEAR(utils::field_max(src_term, 0), 0.5_rt, tol);
+        EXPECT_NEAR(utils::field_min(src_term, 1), 20.25_rt, tol);
+        EXPECT_NEAR(utils::field_max(src_term, 1), 20.25_rt, tol);
+        EXPECT_NEAR(utils::field_max(src_term, 2), 0.0_rt, tol);
+    }
+}
+
 TEST_F(ABLMeshTest, geostrophic_forcing)
 {
     constexpr amrex::Real tol =

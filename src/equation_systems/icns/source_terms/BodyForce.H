@@ -15,7 +15,9 @@ namespace kynema_sgf::pde::icns {
 /* Apply a user-defined body force as a source term
  *
  *  The implementation can apply either a constant source term, or a sinusoidal
- *  term as a function of time.
+ *  term as a function of time. The bulk_velocity type adds a stateless
+ *  proportional controller on one horizontal component (x or y) that drives
+ *  the fluid-volume bulk velocity toward a target value.
  */
 class BodyForce : public MomentumSource::Register<BodyForce>
 {
@@ -32,7 +34,18 @@ public:
     void read_bforce_profile(const std::string& filename);
     void read_bforce_timetable(const std::string& filename);
 
+    //! Bulk velocity from the last controller update (bulk_velocity type)
+    amrex::Real bulk_velocity() const { return m_ub; }
+
+    //! Controller part of the force from the last update
+    amrex::Real bulk_velocity_force() const { return m_ub_force; }
+
 private:
+    //! Compute the bulk velocity from the old velocity and update the force
+    void update_bulk_velocity_force() const;
+
+    const CFDSim& m_sim;
+
     // Time
     const SimTime& m_time;
 
@@ -60,6 +73,20 @@ private:
     amrex::Vector<amrex::Real> m_fx_table;
     amrex::Vector<amrex::Real> m_fy_table;
     amrex::Vector<amrex::Real> m_fz_table;
+
+    // bulk_velocity controller inputs
+    amrex::Real m_target_ub{0.0_rt};
+    amrex::Real m_ub_gain{1.0_rt};
+    // Controlled velocity component (0 = x, 1 = y)
+    int m_ub_dir{0};
+    // Reference height; if <= 0, use fluid volume / (Lx * Ly)
+    amrex::Real m_ub_ref_height{-1.0_rt};
+    std::string m_ub_file;
+
+    // bulk_velocity controller state, updated once per time step
+    mutable int m_ub_step{-1};
+    mutable amrex::Real m_ub{0.0_rt};
+    mutable amrex::Real m_ub_force{0.0_rt};
 };
 
 } // namespace kynema_sgf::pde::icns
